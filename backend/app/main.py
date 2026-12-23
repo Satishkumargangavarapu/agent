@@ -1,0 +1,137 @@
+"""FastAPI server for the local AI Agent platform."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import json
+from typing import AsyncIterator
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from .agent import run_agent_stream
+from .config import CLOUD_API_BASE, CLOUD_MODEL, DEFAULT_MODEL, OLLAMA_BASE_URL, OLLAMA_KEEP_ALIVE
+from .llm_client import _get_client, list_local_models
+from .memory import (
+    create_conversation,
+    delete_conversation,
+    get_messages,
+    init_db,
+    list_conversations,
+)
+from .rag import ingest_document
+from .self_learn import get_self_learn_status
+
+
+async def _warmup_ollama() -> None:
+    try:
+        await _get_client().post(
+            f"{OLLAMA_BASE_URL.rstrip('/')}/api/chat",
+            json={
+                "model": DEFAULT_MODEL,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": False,
+                "keep_alive": OLLAMA_KEEP_ALIVE,
+                "options": {"num_predict": 1},
+            },
+            timeout=15.0,
+        )
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    asyncio.create_task(_warmup_ollama())
+    yield
+
+
+init_db()
+app = FastAPI(title="Local AI Agent", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ChatRequest(BaseModel):
+    conversation_id: str
+    message: str
+    model: str = DEFAULT_MODEL
+    provider: str = "ollama"
+    use_tools: bool = True
+
+
+@app.get("/api/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/self-learn/status")
+async def self_learn_status() -> dict[str, object]:
+    return get_self_learn_status()
+
+
+@app.get("/api/models")
+async def models() -> dict[str, object]:
+    local = await list_local_models()
+    return {
+        "default": DEFAULT_MODEL,
+        "ollama": local or [DEFAULT_MODEL],
+        "cloud_enabled": bool(CLOUD_API_BASE and CLOUD_MODEL),
+        "cloud_model": CLOUD_MODEL,
+    }
+
+
+@app.get("/api/conversations")
+async def get_conversations() -> list[dict]:
+    return list_conversations()
+
+
+@app.post("/api/conversations")
+async def new_conversation() -> dict:
+    return create_conversation()
+
+
+@app.get("/api/conversations/{conv_id}/messages")
+async def conversation_messages(conv_id: str) -> list[dict]:
+    return get_messages(conv_id)
+
+
+@app.delete("/api/conversations/{conv_id}")
+async def remove_conversation(conv_id: str) -> dict[str, bool]:
+    delete_conversation(conv_id)
+    return {"deleted": True}
+
+
+@app.post("/api/upload")
+async def upload_document(file: UploadFile = File(...)) -> dict[str, object]:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty file")
+    count = await ingest_document(file.filename or "uploaded.txt", raw)
+    return {"filename": file.filename, "chunks_indexed": count}
+
+
+@app.post("/api/chat")
+async def chat(req: ChatRequest) -> StreamingResponse:
+    async def event_stream() -> AsyncIterator[str]:
+        try:
+            async for event in run_agent_stream(
+                conv_id=req.conversation_id,
+                user_message=req.message,
+                model=req.model,
+                provider=req.provider,
+                use_tools=req.use_tools,
+            ):
+                yield f"data: {json.dumps(event)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'content': str(exc)})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")

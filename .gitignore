@@ -1,0 +1,21 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.hf_cache/
+
+# Node / Frontend build
+frontend/node_modules/
+frontend/dist/
+
+# Local runtime DB & training checkpoints
+backend/data/*.db
+backend/data/*.jsonl
+training/**/checkpoints/
+*.pt
+*.gguf
+
+# OS / Editor
+.DS_Store
+Thumbs.db
