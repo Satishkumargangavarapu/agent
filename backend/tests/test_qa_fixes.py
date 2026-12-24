@@ -207,3 +207,11 @@ def test_w9_tool_loop_caps_at_3_and_produces_final_answer(iso):
         tokens = "".join(e["content"] for e in events if e["type"] == "token")
         assert "Final summary after tool limit." in tokens
         assert events[-1]["type"] == "done"
+
+
+def test_w3_code_requests_skip_search_unless_explicit():
+    from app.agent import needs_live_web_search
+
+    assert needs_live_web_search("write code to fetch the latest news") is False
+    assert needs_live_web_search("write a python script to fetch current bitcoin price") is False
+    assert needs_live_web_search("search the web for latest news and write a summary script") is True

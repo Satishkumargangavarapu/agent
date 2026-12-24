@@ -211,7 +211,7 @@ def test_classifier_and_prefix_edge_cases():
     assert needs_live_web_search("current branch in git") is False
     assert needs_live_web_search("who is the current CEO of Google") is True
     assert needs_live_web_search("exchange rate USD to EUR") is True
-    assert needs_live_web_search("write a python script to fetch current bitcoin price") is True
+    assert needs_live_web_search("write a python script to fetch current bitcoin price") is False
 
 
 def test_agent_modes_and_error_resilience(iso_env):

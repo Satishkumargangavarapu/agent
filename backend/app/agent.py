@@ -58,7 +58,7 @@ FALSE_LIVE_PATTERN = re.compile(
 )
 
 EXPLICIT_SEARCH_PATTERN = re.compile(
-    r"\b(search|look\s*up|google|find\s+online|check\s+web|web\s+search|latest\s+news)\b",
+    r"\b(search|look\s*up|google|find\s+online|check\s+web|web\s+search)\b",
     re.IGNORECASE,
 )
 
@@ -102,11 +102,11 @@ def estimate_tokens(text: str) -> int:
 
 
 def needs_live_web_search(text: str) -> bool:
-    """Smarter classifier avoiding false positives like 'learning rate' or 'electric current'."""
+    """Smarter classifier: code-writing requests skip search unless user explicitly asks to search."""
     if EXPLICIT_SEARCH_PATTERN.search(text):
         return True
     cleaned = FALSE_LIVE_PATTERN.sub("", text)
-    if CODE_INTENT_PATTERN.search(cleaned) and not LIVE_REAL_WORLD_PATTERN.search(cleaned):
+    if CODE_INTENT_PATTERN.search(cleaned):
         return False
     return bool(LIVE_REAL_WORLD_PATTERN.search(cleaned))
 
