@@ -9,7 +9,7 @@ from typing import AsyncIterator
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from .agent import run_agent_stream
 from .config import (
@@ -82,12 +82,19 @@ app.add_middleware(
 
 class ChatRequest(BaseModel):
     conversation_id: str
-    message: str
+    message: str = Field(..., min_length=1, max_length=16000)
     model: str = DEFAULT_MODEL
     provider: str = "ollama"
     use_tools: bool = True
     force_web_search: bool = False
     auto_approve_code: bool = False
+
+    @field_validator("message")
+    @classmethod
+    def reject_blank_message(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Message must not be empty or whitespace-only.")
+        return value
 
 
 class RenameRequest(BaseModel):

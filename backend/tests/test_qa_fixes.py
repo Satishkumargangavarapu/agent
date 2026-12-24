@@ -165,3 +165,11 @@ def test_a3_foreign_keys_and_404_for_unknown_chats(iso):
     # Direct DB layer enforces foreign keys too
     with pytest.raises(sqlite3.IntegrityError):
         memory.add_message("unknown-chat-id", "user", "orphan")
+
+
+def test_a4_reject_empty_whitespace_and_oversized_messages(iso):
+    with TestClient(app) as client:
+        cid = client.post("/api/conversations").json()["id"]
+        assert client.post("/api/chat", json={"conversation_id": cid, "message": ""}).status_code == 422
+        assert client.post("/api/chat", json={"conversation_id": cid, "message": "   \n\t  "}).status_code == 422
+        assert client.post("/api/chat", json={"conversation_id": cid, "message": "x" * 16001}).status_code == 422
