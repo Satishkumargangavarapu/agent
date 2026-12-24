@@ -32,3 +32,7 @@ MAX_HISTORY_CHARS = int(os.getenv("MAX_HISTORY_CHARS", "6000"))
 
 # Disabled by default on 8 GB RAM so nomic-embed-text doesn't evict the chat LLM from memory.
 AUTO_EMBED_LEARNED = os.getenv("AUTO_EMBED_LEARNED", "0") == "1"
+
+# Code execution is disabled by default. Enable ONLY with a real Docker container sandbox.
+ENABLE_CODE_EXEC = os.getenv("ENABLE_CODE_EXEC", "0") == "1"
+CODE_EXEC_IMAGE = os.getenv("CODE_EXEC_IMAGE", "python:3.12-alpine")

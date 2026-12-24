@@ -28,7 +28,7 @@ from app.agent import (  # noqa: E402
 )
 from app.main import app  # noqa: E402
 from app.rag import chunk_text, extract_text_from_bytes  # noqa: E402
-from app.tools.code_exec import run_python, validate_safe_python  # noqa: E402
+from app.tools.code_exec import build_docker_command, run_python  # noqa: E402
 from app.tools.web_search import _format_source_label, _is_real_url, clean_search_query, web_search  # noqa: E402
 
 
@@ -119,14 +119,17 @@ def test_per_chat_rag_docx_and_csv(temp_db):
 
 
 def test_code_exec_sandbox_safety():
-    assert validate_safe_python("print(6 * 7)") is None
-    assert validate_safe_python("import os\nos.listdir('.')") is not None
-    assert validate_safe_python("open('secret.txt')") is not None
-
-    assert asyncio.run(run_python("print(6 * 7)")) == "42"
-    assert "Blocked import 'os'" in asyncio.run(run_python("import os\nprint(1)"))
-    assert "ValueError: boom" in asyncio.run(run_python("raise ValueError('boom')"))
-    assert "timed out" in asyncio.run(run_python("import time; time.sleep(10)")).lower()
+    # Disabled by default — no host execution permitted
+    assert "disabled" in asyncio.run(run_python("print(6 * 7)")).lower()
+    assert "disabled" in asyncio.run(run_python("import os\nprint(1)")).lower()
+    # Docker sandbox command enforces no network, read-only rootfs, memory/CPU/pid caps, non-root
+    cmd = build_docker_command()
+    assert "--network=none" in cmd
+    assert "--read-only" in cmd
+    assert "--memory=128m" in cmd
+    assert "--pids-limit=32" in cmd
+    assert "--user=65534:65534" in cmd
+    assert "-v" not in cmd and "--volume" not in cmd
 
 
 def test_web_search_error_handling():
@@ -218,7 +221,10 @@ def test_code_approval_gate_and_run_endpoint(temp_db):
         async def fake_tool_stream(*args, **kwargs):
             yield '```tool\n{"tool": "run_python", "input": "print(21 * 2)"}\n```'
 
-        with patch("app.agent.chat_stream", side_effect=fake_tool_stream):
+        with (
+            patch("app.agent.is_sandbox_available", return_value=True),
+            patch("app.agent.chat_stream", side_effect=fake_tool_stream),
+        ):
             resp = client.post(
                 "/api/chat",
                 json={"conversation_id": cid, "message": "compute 21*2", "model": "qwen2.5:3b"},
@@ -226,8 +232,15 @@ def test_code_approval_gate_and_run_endpoint(temp_db):
             events = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith("data: ")]
             assert any(e["type"] == "approval_required" and e["tool"] == "run_python" for e in events)
 
-        r_exec = client.post("/api/tools/run_python", json={"code": "print(21 * 2)"})
-        assert r_exec.json()["output"] == "42"
+        # Disabled by default -> 403
+        assert client.post("/api/tools/run_python", json={"code": "print(21 * 2)"}).status_code == 403
+        # When Docker sandbox is available -> executes through sandbox wrapper
+        with (
+            patch("app.main.is_sandbox_available", return_value=True),
+            patch("app.main.run_python", new=AsyncMock(return_value="42")),
+        ):
+            r_exec = client.post("/api/tools/run_python", json={"code": "print(21 * 2)"})
+            assert r_exec.status_code == 200 and r_exec.json()["output"] == "42"
 
 
 def test_uncertainty_auto_web_search_and_self_learning(temp_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

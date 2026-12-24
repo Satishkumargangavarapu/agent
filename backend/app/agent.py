@@ -19,7 +19,7 @@ from .memory import (
 )
 from .rag import search_docs
 from .self_learn import record_learned_example
-from .tools.code_exec import run_python
+from .tools.code_exec import is_sandbox_available, run_python
 from .tools.web_search import clean_search_query, web_search_structured
 
 SYSTEM_PROMPT = (
@@ -348,10 +348,19 @@ async def run_agent_stream(
         tool_name = str(call["tool"])
         tool_input = str(call["input"])
 
-        # Require explicit user confirmation before executing Python code
+        # Require real OS/container sandbox AND explicit user confirmation before running Python code
         if tool_name == "run_python" and not auto_approve_code:
-            msg_text = f"I'd like to run this Python snippet in the sandbox — click **Run Code** below to execute it:\n\n```python\n{tool_input}\n```"
-            yield {"type": "approval_required", "tool": "run_python", "input": tool_input}
+            if not is_sandbox_available():
+                msg_text = (
+                    "Code execution is disabled because no OS/container sandbox (Docker) is configured. "
+                    f"You can review and run this snippet yourself:\n\n```python\n{tool_input}\n```"
+                )
+            else:
+                msg_text = (
+                    "I'd like to run this Python snippet in an isolated container sandbox — "
+                    f"click **Run Code** below to execute it:\n\n```python\n{tool_input}\n```"
+                )
+                yield {"type": "approval_required", "tool": "run_python", "input": tool_input}
             yield {"type": "token", "content": msg_text}
             msg_id = add_message(conv_id, "assistant", msg_text)
             yield {"type": "saved", "message_id": msg_id}

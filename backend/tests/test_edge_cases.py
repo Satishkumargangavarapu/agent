@@ -28,7 +28,7 @@ from app.agent import (  # noqa: E402
 from app.main import app  # noqa: E402
 from app.rag import chunk_text, extract_text_from_bytes, search_docs  # noqa: E402
 from app.tools import web_search as ws_mod  # noqa: E402
-from app.tools.code_exec import run_python, validate_safe_python  # noqa: E402
+from app.tools.code_exec import run_python  # noqa: E402
 from app.tools.web_search import _is_real_url, clean_search_query  # noqa: E402
 
 
@@ -130,28 +130,35 @@ def test_document_extraction_and_per_chat_edge_cases(iso_env):
 
 
 @pytest.mark.parametrize(
-    "bad_code,expected",
+    "bad_code",
     [
-        ("from os import system\nsystem('whoami')", "Blocked import 'os'"),
-        ("import subprocess as sp\nsp.run(['dir'])", "Blocked import 'subprocess'"),
-        ("from pathlib import Path\nPath('.')", "Blocked import 'pathlib'"),
-        ("import socket", "Blocked import 'socket'"),
-        ("eval('1+1')", "Blocked call 'eval()'"),
-        ("exec('x=1')", "Blocked call 'exec()'"),
-        ("__import__('os')", "Blocked call '__import__()'"),
-        ("open('test.txt', 'w')", "Blocked call 'open()'"),
-        ("def broken(:", "SyntaxError"),
+        "from os import system\nsystem('whoami')",
+        "import subprocess as sp\nsp.run(['dir'])",
+        "from pathlib import Path\nPath('.')",
+        "import socket",
+        "eval('1+1')",
+        "exec('x=1')",
+        "__import__('os')",
+        "open('test.txt', 'w')",
+        "getattr(__builtins__, 'open')('test.txt')",
+        "def broken(:",
     ],
 )
-def test_sandbox_blocks_dangerous_code(bad_code: str, expected: str):
-    msg = validate_safe_python(bad_code)
-    assert msg is not None and expected in msg
-    assert "Sandbox rejected" in asyncio.run(run_python(bad_code))
+def test_sandbox_blocks_dangerous_code(bad_code: str):
+    # Disabled by default when no Docker sandbox is configured: zero host execution
+    out = asyncio.run(run_python(bad_code))
+    assert "disabled" in out.lower()
 
 
 def test_sandbox_output_truncation():
-    out = asyncio.run(run_python("print('x' * 5000)"))
-    assert len(out) == 3000
+    import subprocess
+    fake_proc = MagicMock(stdout="x" * 5000, stderr="")
+    with (
+        patch("app.tools.code_exec.is_sandbox_available", return_value=True),
+        patch("app.tools.code_exec.subprocess.run", return_value=fake_proc),
+    ):
+        out = asyncio.run(run_python("print('x' * 5000)"))
+        assert len(out) == 3000
 
 
 def test_web_search_query_url_and_cache_edge_cases(iso_env):
@@ -251,7 +258,11 @@ def test_agent_modes_and_error_resilience(iso_env):
             else:
                 yield "The result is 81."
 
-        with patch("app.agent.chat_stream", side_effect=code_loop_stream):
+        with (
+            patch("app.agent.is_sandbox_available", return_value=True),
+            patch("app.agent.run_python", new=AsyncMock(return_value="81")),
+            patch("app.agent.chat_stream", side_effect=code_loop_stream),
+        ):
             resp = client.post(
                 "/api/chat",
                 json={"conversation_id": cid, "message": "9*9", "auto_approve_code": True},

@@ -1,69 +1,53 @@
-"""Safer sandboxed Python subprocess runner with AST import restrictions and timeout."""
+"""Python execution tool: DISABLED by default unless a real Docker sandbox is enabled."""
 
 from __future__ import annotations
 
-import ast
 import asyncio
+import shutil
 import subprocess
-import sys
-import tempfile
-from pathlib import Path
 
-BLOCKED_MODULES = {
-    "os",
-    "sys",
-    "subprocess",
-    "shutil",
-    "socket",
-    "urllib",
-    "http",
-    "requests",
-    "httpx",
-    "pathlib",
-    "ctypes",
-    "winreg",
-    "multiprocessing",
-    "threading",
-    "signal",
-}
-BLOCKED_CALLS = {"open", "eval", "exec", "compile", "__import__", "input"}
+from ..config import CODE_EXEC_IMAGE, ENABLE_CODE_EXEC
+
+MAX_OUTPUT_CHARS = 3000
+SANDBOX_TIMEOUT_S = 5
 
 
-def validate_safe_python(code: str) -> str | None:
-    """Reject obviously dangerous imports/calls before running user-approved snippets."""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError as exc:
-        return f"SyntaxError: {exc}"
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".")[0]
-                if root in BLOCKED_MODULES:
-                    return f"Blocked import '{root}' in sandbox."
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root = node.module.split(".")[0]
-            if root in BLOCKED_MODULES:
-                return f"Blocked import '{root}' in sandbox."
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in BLOCKED_CALLS:
-                return f"Blocked call '{node.func.id}()' in sandbox."
-    return None
+def is_sandbox_available() -> bool:
+    """True only when explicitly enabled AND Docker is installed for container isolation."""
+    return bool(ENABLE_CODE_EXEC and shutil.which("docker"))
 
 
-def _run_sync(code: str, timeout_s: int = 5) -> str:
-    violation = validate_safe_python(code)
-    if violation:
-        return f"Sandbox rejected code: {violation}"
+def build_docker_command() -> list[str]:
+    """Container command with no network, read-only rootfs, no host mounts, and resource caps."""
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "-i",
+        "--network=none",
+        "--read-only",
+        "--memory=128m",
+        "--cpus=0.5",
+        "--pids-limit=32",
+        "--user=65534:65534",
+        CODE_EXEC_IMAGE,
+        "python",
+        "-I",
+        "-",
+    ]
 
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
-        f.write(code)
-        script_path = Path(f.name)
+
+def _run_sync(code: str, timeout_s: int = SANDBOX_TIMEOUT_S) -> str:
+    if not is_sandbox_available():
+        return (
+            "Code execution is disabled because no OS/container sandbox (Docker) is configured. "
+            "Set ENABLE_CODE_EXEC=1 with Docker installed to enable isolated execution."
+        )
 
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", "-S", str(script_path)],
+            build_docker_command(),
+            input=code,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -71,13 +55,11 @@ def _run_sync(code: str, timeout_s: int = 5) -> str:
         )
         out = (proc.stdout or "") + (f"\n[stderr]\n{proc.stderr}" if proc.stderr else "")
         out = out.strip() or "(no output)"
-        return out[:3000]
+        return out[:MAX_OUTPUT_CHARS]
     except subprocess.TimeoutExpired:
         return f"Execution timed out after {timeout_s}s."
     except Exception as exc:
         return f"Execution error: {exc}"
-    finally:
-        script_path.unlink(missing_ok=True)
 
 
 async def run_python(code: str) -> str:

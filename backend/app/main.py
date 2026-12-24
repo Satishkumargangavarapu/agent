@@ -34,7 +34,7 @@ from .memory import (
 )
 from .rag import ingest_document
 from .self_learn import get_self_learn_status
-from .tools.code_exec import run_python
+from .tools.code_exec import is_sandbox_available, run_python
 
 
 async def _warmup_ollama() -> None:
@@ -119,6 +119,7 @@ async def models() -> dict[str, object]:
         "ollama": local or [DEFAULT_MODEL],
         "cloud_enabled": bool(CLOUD_API_BASE and CLOUD_MODEL),
         "cloud_model": CLOUD_MODEL,
+        "code_exec_enabled": is_sandbox_available(),
     }
 
 
@@ -174,6 +175,11 @@ async def upload_document(
 
 @app.post("/api/tools/run_python")
 async def execute_approved_python(req: RunPythonRequest) -> dict[str, str]:
+    if not is_sandbox_available():
+        raise HTTPException(
+            status_code=403,
+            detail="Code execution is disabled because no OS/container sandbox (Docker) is configured.",
+        )
     output = await run_python(req.code)
     return {"output": output}
 
