@@ -161,16 +161,38 @@ async def remove_conversation(conv_id: str) -> dict[str, bool]:
     return {"deleted": True}
 
 
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB cap to protect 8 GB RAM laptops
+
+
 @app.post("/api/upload")
 async def upload_document(
     file: UploadFile = File(...),
     conversation_id: str = Form(default=""),
 ) -> dict[str, object]:
-    raw = await file.read()
+    buf = bytearray()
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="File too large. Maximum size is 10 MB.")
+    raw = bytes(buf)
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file")
-    count = await ingest_document(file.filename or "uploaded.txt", raw, conversation_id=conversation_id)
-    return {"filename": file.filename, "chunks_indexed": count, "conversation_id": conversation_id}
+    filename = file.filename or "uploaded.txt"
+    try:
+        count = await ingest_document(filename, raw, conversation_id=conversation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    resp: dict[str, object] = {
+        "filename": filename,
+        "chunks_indexed": count,
+        "conversation_id": conversation_id,
+    }
+    if count == 0 and filename.lower().endswith(".pdf"):
+        resp["warning"] = "No extractable text found in PDF (it may be scanned or image-only)."
+    return resp
 
 
 @app.post("/api/tools/run_python")

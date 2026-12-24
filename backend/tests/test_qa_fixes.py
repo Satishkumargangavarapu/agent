@@ -80,3 +80,46 @@ def test_d5_untrusted_data_wrapped_and_blocks_injected_tool_call(iso):
             # Injected follow-up tool call after reading untrusted doc MUST require approval, NOT auto-run!
             assert mock_ws.call_count == 0
             assert any(e["type"] == "approval_required" and e["tool"] == "web_search" for e in events)
+
+
+def test_d2_upload_validation_size_binary_corrupt_and_scanned_pdf(iso):
+    import io
+    from pypdf import PdfWriter
+
+    with TestClient(app) as client:
+        cid = client.post("/api/conversations").json()["id"]
+
+        # 1. Oversized (>10 MB) -> 413
+        big = b"a" * (10 * 1024 * 1024 + 1)
+        r_big = client.post("/api/upload", data={"conversation_id": cid}, files={"file": ("big.txt", big, "text/plain")})
+        assert r_big.status_code == 413
+
+        # 2. Binary / renamed .exe posing as .txt -> 400
+        r_bin = client.post(
+            "/api/upload",
+            data={"conversation_id": cid},
+            files={"file": ("fake.txt", b"MZ\x90\x00\x03\x00binary\x00payload", "text/plain")},
+        )
+        assert r_bin.status_code == 400
+
+        # 3. Corrupt PDF -> 400 (no unhandled 500 PdfStreamError)
+        r_bad = client.post(
+            "/api/upload",
+            data={"conversation_id": cid},
+            files={"file": ("corrupt.pdf", b"%PDF-corrupt-garbage", "application/pdf")},
+        )
+        assert r_bad.status_code == 400
+
+        # 4. Scanned / blank PDF -> 200 with clear warning
+        pdf_buf = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        writer.write(pdf_buf)
+        r_scan = client.post(
+            "/api/upload",
+            data={"conversation_id": cid},
+            files={"file": ("scanned.pdf", pdf_buf.getvalue(), "application/pdf")},
+        )
+        assert r_scan.status_code == 200
+        assert r_scan.json()["chunks_indexed"] == 0
+        assert "warning" in r_scan.json() and r_scan.json()["warning"]

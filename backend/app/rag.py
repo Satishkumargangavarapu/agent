@@ -5,9 +5,25 @@ from __future__ import annotations
 import csv
 import io
 from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 from .llm_client import embed_text
 from .memory import search_doc_chunks, store_doc_chunks
+
+ALLOWED_EXTENSIONS = {".txt", ".md", ".pdf", ".docx", ".csv"}
+
+
+def _is_binary_bytes(raw: bytes) -> bool:
+    if b"\x00" in raw[:8192]:
+        return True
+    sample = raw[:4096]
+    if not sample:
+        return False
+    try:
+        sample.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        return True
 
 
 def chunk_text(text: str, chunk_size: int = 700, overlap: int = 100) -> list[str]:
@@ -27,13 +43,23 @@ def chunk_text(text: str, chunk_size: int = 700, overlap: int = 100) -> list[str
 
 def extract_text_from_bytes(filename: str, raw: bytes) -> str:
     lower = filename.lower()
+    ext = "." + lower.rsplit(".", 1)[-1] if "." in lower else ""
+    if ext and ext not in ALLOWED_EXTENSIONS:
+        raise ValueError(f"Unsupported file type '{ext}'. Allowed: PDF, DOCX, CSV, TXT, MD.")
+
     if lower.endswith(".pdf"):
-        reader = PdfReader(io.BytesIO(raw))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        try:
+            reader = PdfReader(io.BytesIO(raw))
+            return "\n".join(page.extract_text() or "" for page in reader.pages)
+        except (PdfReadError, Exception) as exc:
+            raise ValueError(f"Corrupt or unreadable PDF file: {exc}") from exc
     if lower.endswith(".docx"):
         from docx import Document
 
-        doc = Document(io.BytesIO(raw))
+        try:
+            doc = Document(io.BytesIO(raw))
+        except Exception as exc:
+            raise ValueError(f"Corrupt or unreadable DOCX file: {exc}") from exc
         parts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
         for table in doc.tables:
             for row in table.rows:
@@ -41,6 +67,8 @@ def extract_text_from_bytes(filename: str, raw: bytes) -> str:
                 if vals:
                     parts.append(" | ".join(vals))
         return "\n".join(parts)
+    if _is_binary_bytes(raw):
+        raise ValueError("Binary file detected posing as text; upload rejected.")
     if lower.endswith(".csv"):
         decoded = raw.decode("utf-8", errors="ignore")
         reader = csv.reader(io.StringIO(decoded))
