@@ -26,6 +26,7 @@ from .memory import (
     create_conversation,
     delete_conversation,
     delete_messages_from,
+    get_conversation,
     get_messages,
     init_db,
     list_chat_docs,
@@ -169,6 +170,8 @@ async def upload_document(
     file: UploadFile = File(...),
     conversation_id: str = Form(default=""),
 ) -> dict[str, object]:
+    if conversation_id and get_conversation(conversation_id) is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
     buf = bytearray()
     while True:
         chunk = await file.read(65536)
@@ -213,6 +216,9 @@ async def execute_approved_python(req: RunPythonRequest) -> dict[str, str]:
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest) -> StreamingResponse:
+    if get_conversation(req.conversation_id) is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
     async def event_stream() -> AsyncIterator[str]:
         try:
             async for event in run_agent_stream(

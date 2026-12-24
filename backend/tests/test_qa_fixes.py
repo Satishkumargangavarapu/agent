@@ -143,3 +143,25 @@ def test_d3_duplicate_upload_skipped_by_content_hash(iso):
         assert r2.json().get("duplicate") is True
         assert r3.json()["chunks_indexed"] == 1
         assert sum(d["chunks"] for d in client.get(f"/api/conversations/{c1}/docs").json()) == 1
+
+
+def test_a3_foreign_keys_and_404_for_unknown_chats(iso):
+    import sqlite3
+
+    with TestClient(app) as client:
+        r_chat = client.post(
+            "/api/chat",
+            json={"conversation_id": "unknown-chat-id", "message": "hello", "use_tools": False},
+        )
+        assert r_chat.status_code == 404
+
+        r_up = client.post(
+            "/api/upload",
+            data={"conversation_id": "unknown-chat-id"},
+            files={"file": ("a.txt", b"hello", "text/plain")},
+        )
+        assert r_up.status_code == 404
+
+    # Direct DB layer enforces foreign keys too
+    with pytest.raises(sqlite3.IntegrityError):
+        memory.add_message("unknown-chat-id", "user", "orphan")
