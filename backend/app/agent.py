@@ -308,13 +308,19 @@ async def run_agent_stream(
     messages.append({"role": "user", "content": user_message})
 
     max_tool_steps = 3 if use_tools else 0
+    tool_steps_used = 0
     collected_sources: list[dict[str, str]] = []
     saw_untrusted = False
 
-    for _ in range(max_tool_steps + 1):
+    while True:
         prefix_buf = ""
-        decided_direct = not use_tools
+        decided_direct = not use_tools or tool_steps_used >= max_tool_steps
         full_chunks: list[str] = []
+
+        if use_tools and tool_steps_used >= max_tool_steps and tool_steps_used > 0:
+            messages.append(
+                {"role": "system", "content": "Tool limit reached (3). Give your final answer now without calling any tools."}
+            )
 
         async for token in chat_stream(messages, model=model, provider=provider):
             full_chunks.append(token)
@@ -390,6 +396,7 @@ async def run_agent_stream(
             return
 
         yield {"type": "tool_call", "tool": tool_name, "input": tool_input}
+        tool_steps_used += 1
         result, sources = await _execute_tool(tool_name, tool_input, conv_id=conv_id)
         if tool_name in {"web_search", "search_docs"}:
             saw_untrusted = True

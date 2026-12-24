@@ -173,3 +173,37 @@ def test_a4_reject_empty_whitespace_and_oversized_messages(iso):
         assert client.post("/api/chat", json={"conversation_id": cid, "message": ""}).status_code == 422
         assert client.post("/api/chat", json={"conversation_id": cid, "message": "   \n\t  "}).status_code == 422
         assert client.post("/api/chat", json={"conversation_id": cid, "message": "x" * 16001}).status_code == 422
+
+
+def test_w9_tool_loop_caps_at_3_and_produces_final_answer(iso):
+    import json
+    from unittest.mock import AsyncMock, patch
+    from app import agent as agent_mod
+
+    with TestClient(app) as client:
+        cid = client.post("/api/conversations").json()["id"]
+        calls = 0
+
+        async def loop_stream(messages, **kwargs):
+            nonlocal calls
+            calls += 1
+            if any("Tool limit reached (3)" in m.get("content", "") for m in messages):
+                yield "Final summary after tool limit."
+            else:
+                yield '```tool\n{"tool": "run_python", "input": "print(1)"}\n```'
+
+        with (
+            patch.object(agent_mod, "is_sandbox_available", return_value=True),
+            patch.object(agent_mod, "run_python", new=AsyncMock(return_value="1")),
+            patch.object(agent_mod, "chat_stream", side_effect=loop_stream),
+        ):
+            r = client.post(
+                "/api/chat",
+                json={"conversation_id": cid, "message": "compute step by step", "auto_approve_code": True},
+            )
+        events = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: ")]
+        tool_calls = [e for e in events if e["type"] == "tool_call"]
+        assert len(tool_calls) == 3
+        tokens = "".join(e["content"] for e in events if e["type"] == "token")
+        assert "Final summary after tool limit." in tokens
+        assert events[-1]["type"] == "done"
