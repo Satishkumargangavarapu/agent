@@ -86,7 +86,7 @@ d:\llm\
 | `DELETE` | `/api/conversations/{id}` | Deletes conversation, messages, and its `doc_chunks` |
 | `POST` | `/api/upload` | Multipart (`file`, `conversation_id`). Returns `404` for unknown chat, `413` >10 MB, `400` empty/binary/corrupt PDF/bad extension; includes `duplicate: true` or `warning` when applicable |
 | `POST` | `/api/tools/run_python` | Returns **`403`** unless `ENABLE_CODE_EXEC=1` and Docker is installed |
-| `POST` | `/api/chat` | Validates `message` (`1..16000` chars, non-whitespace -> `422`), returns `404` for unknown chat, streams SSE (`user_saved`, `tool_call`, `tool_result`, `sources`, `approval_required`, `token`, `saved`, `error`, `done`) |
+| `POST` | `/api/chat` | Validates `message` (`1..5000` chars via `MAX_MESSAGE_CHARS`, non-whitespace -> `422`), returns `404` for unknown chat, routes FX pairs deterministically to `fx_rates.py`, streams SSE (`user_saved`, `tool_call`, `tool_result`, `sources`, `approval_required`, `token`, `saved`, `error`, `done`) |
 
 ---
 
@@ -102,6 +102,7 @@ d:\llm\
 | `OLLAMA_MAX_TOKENS` | `1280` | Max generated tokens per reply |
 | `OLLAMA_KEEP_ALIVE` | `30m` | Keeps model hot in RAM |
 | `MAX_INPUT_TOKEN_BUDGET` | `1600` | Input history budget before rolling summary triggers |
+| `MAX_MESSAGE_CHARS` | `5000` | Per-message char limit (~1,250 tokens) to fit `num_ctx=3072` with room for output |
 | `AUTO_EMBED_LEARNED` | `0` | Set `1` only with 16 GB+ RAM |
 | `ENABLE_CODE_EXEC` | `0` | Set `1` **only** when Docker is installed for container sandboxing |
 | `CODE_EXEC_IMAGE` | `python:3.12-alpine` | Docker sandbox image |
@@ -123,10 +124,10 @@ cd d:\llm\frontend
 npm run dev
 ```
 
-### Run All Tests (`43` tests) & Production Build
+### Run All Tests (`44` pytest + `2` Playwright E2E) & Production Build
 ```powershell
 d:\llm\.venv\Scripts\python.exe -m pytest d:\llm\backend\tests d:\llm\training\01_tiny_llm_scratch\tests -v
-cd d:\llm\frontend; npm run build
+cd d:\llm\frontend; npm run build; npm run test:e2e
 ```
 
 ### Train Local TinyGPT
