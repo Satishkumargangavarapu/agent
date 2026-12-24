@@ -1,18 +1,45 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
-import { Bot, Check, Copy, FileUp, Globe, Plus, Send, Square, Trash2, Wrench } from 'lucide-react'
+import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import rehypeKatex from 'rehype-katex'
+import rehypeHighlight from 'rehype-highlight'
+import 'katex/dist/katex.min.css'
+import 'highlight.js/styles/github-dark.css'
+import {
+  Bot,
+  Check,
+  Cloud,
+  Copy,
+  ExternalLink,
+  FileText,
+  FileUp,
+  Globe,
+  Pencil,
+  Play,
+  Plus,
+  RotateCcw,
+  Search,
+  Send,
+  Square,
+  Trash2,
+  Wrench,
+  X,
+} from 'lucide-react'
 
-function CodeBlock({ children, className }) {
+function extractText(node) {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(extractText).join('')
+  if (node && typeof node === 'object' && node.props?.children) return extractText(node.props.children)
+  return ''
+}
+
+function PreBlock({ children }) {
   const [copied, setCopied] = useState(false)
-  const text = String(children).replace(/\n$/, '')
-  const isBlock = Boolean(className) || text.includes('\n')
-
-  if (!isBlock) {
-    return <code className={className}>{children}</code>
-  }
+  const rawCode = extractText(children).replace(/\n$/, '')
 
   function copy() {
-    navigator.clipboard?.writeText(text)
+    navigator.clipboard?.writeText(rawCode)
     setCopied(true)
     setTimeout(() => setCopied(false), 1500)
   }
@@ -22,27 +49,57 @@ function CodeBlock({ children, className }) {
       <button className="copy-code-btn" onClick={copy} type="button">
         {copied ? <Check size={12} /> : <Copy size={12} />} {copied ? 'Copied' : 'Copy'}
       </button>
-      <pre>
-        <code className={className}>{text}</code>
-      </pre>
+      <pre>{children}</pre>
     </div>
   )
 }
 
+function groupConversationsByDate(convs) {
+  const now = new Date()
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const startYesterday = new Date(startToday.getTime() - 86400000)
+  const startWeek = new Date(startToday.getTime() - 7 * 86400000)
+
+  const groups = { Today: [], Yesterday: [], 'Previous 7 Days': [], Older: [] }
+  for (const c of convs) {
+    const rawDate = c.created_at ? new Date(c.created_at.replace(' ', 'T') + 'Z') : now
+    if (rawDate >= startToday) groups.Today.push(c)
+    else if (rawDate >= startYesterday) groups.Yesterday.push(c)
+    else if (rawDate >= startWeek) groups['Previous 7 Days'].push(c)
+    else groups.Older.push(c)
+  }
+  return Object.entries(groups).filter(([, items]) => items.length > 0)
+}
+
 export default function App() {
   const [conversations, setConversations] = useState([])
+  const [searchQuery, setSearchQuery] = useState('')
+  const [renamingId, setRenamingId] = useState(null)
+  const [renameDraft, setRenameDraft] = useState('')
   const [activeId, setActiveId] = useState(null)
   const [messages, setMessages] = useState([])
+  const [chatDocs, setChatDocs] = useState([])
   const [input, setInput] = useState('')
+  const [editingIdx, setEditingIdx] = useState(null)
+  const [editDraft, setEditDraft] = useState('')
+
   const [models, setModels] = useState(['qwen2.5:3b'])
   const [selectedModel, setSelectedModel] = useState('qwen2.5:3b')
+  const [provider, setProvider] = useState('ollama')
+  const [cloudEnabled, setCloudEnabled] = useState(false)
+  const [cloudModel, setCloudModel] = useState('')
+
   const [useTools, setUseTools] = useState(true)
   const [forceWeb, setForceWeb] = useState(false)
   const [streaming, setStreaming] = useState(false)
   const [uploadStatus, setUploadStatus] = useState('')
+  const [dragActive, setDragActive] = useState(false)
+
   const bottomRef = useRef(null)
   const fileInputRef = useRef(null)
   const abortRef = useRef(null)
+
+  const groupedConvs = useMemo(() => groupConversationsByDate(conversations), [conversations])
 
   useEffect(() => {
     fetch('/api/models')
@@ -52,22 +109,42 @@ export default function App() {
           setModels(data.ollama)
           setSelectedModel(data.default || data.ollama[0])
         }
+        setCloudEnabled(Boolean(data.cloud_enabled))
+        setCloudModel(data.cloud_model || '')
       })
       .catch(() => {})
-
-    loadConversations()
+    loadConversations('')
   }, [])
+
+  useEffect(() => {
+    const timer = setTimeout(() => loadConversations(searchQuery), 200)
+    return () => clearTimeout(timer)
+  }, [searchQuery])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  async function loadConversations() {
-    const res = await fetch('/api/conversations')
+  async function loadConversations(q = '') {
+    const url = q.trim() ? `/api/conversations?q=${encodeURIComponent(q.trim())}` : '/api/conversations'
+    const res = await fetch(url)
     const data = await res.json()
     setConversations(data)
-    if (data.length > 0 && !activeId) {
+    if (!q.trim() && data.length > 0 && !activeId) {
       selectConversation(data[0].id)
+    }
+  }
+
+  async function loadChatDocs(id) {
+    if (!id) {
+      setChatDocs([])
+      return
+    }
+    try {
+      const res = await fetch(`/api/conversations/${id}/docs`)
+      setChatDocs(await res.json())
+    } catch {
+      setChatDocs([])
     }
   }
 
@@ -77,13 +154,35 @@ export default function App() {
     setConversations((prev) => [conv, ...prev])
     setActiveId(conv.id)
     setMessages([])
+    setChatDocs([])
+    setEditingIdx(null)
+    return conv.id
   }
 
   async function selectConversation(id) {
     setActiveId(id)
+    setEditingIdx(null)
     const res = await fetch(`/api/conversations/${id}/messages`)
-    const data = await res.json()
-    setMessages(data)
+    setMessages(await res.json())
+    loadChatDocs(id)
+  }
+
+  async function startRename(e, conv) {
+    e.stopPropagation()
+    setRenamingId(conv.id)
+    setRenameDraft(conv.title)
+  }
+
+  async function commitRename(id) {
+    const title = renameDraft.trim()
+    setRenamingId(null)
+    if (!title) return
+    await fetch(`/api/conversations/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    })
+    setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, title } : c)))
   }
 
   async function removeConversation(e, id) {
@@ -93,23 +192,34 @@ export default function App() {
     if (activeId === id) {
       setActiveId(null)
       setMessages([])
+      setChatDocs([])
     }
   }
 
-  async function handleUpload(e) {
-    const file = e.target.files?.[0]
+  async function uploadFile(file) {
     if (!file) return
+    let convId = activeId
+    if (!convId) convId = await createNewChat()
     setUploadStatus(`Indexing ${file.name}...`)
     const form = new FormData()
     form.append('file', file)
+    form.append('conversation_id', convId)
     try {
       const res = await fetch('/api/upload', { method: 'POST', body: form })
+      if (!res.ok) throw new Error('Upload failed')
       const data = await res.json()
       setUploadStatus(`Indexed ${data.chunks_indexed} chunks from ${data.filename}`)
+      loadChatDocs(convId)
     } catch {
-      setUploadStatus('Upload failed')
+      setUploadStatus(`Failed to index ${file.name}`)
     }
-    e.target.value = ''
+  }
+
+  function handleDrop(e) {
+    e.preventDefault()
+    setDragActive(false)
+    const file = e.dataTransfer?.files?.[0]
+    if (file) uploadFile(file)
   }
 
   function stopStreaming() {
@@ -117,29 +227,52 @@ export default function App() {
     setStreaming(false)
   }
 
-  async function sendMessage(overrideText) {
+  async function approveAndRunCode(msgIdx, code) {
+    setMessages((prev) =>
+      prev.map((m, i) => (i === msgIdx ? { ...m, approvalRunning: true, approvalResult: '' } : m)),
+    )
+    try {
+      const res = await fetch('/api/tools/run_python', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      })
+      const data = await res.json()
+      setMessages((prev) =>
+        prev.map((m, i) =>
+          i === msgIdx ? { ...m, approvalRunning: false, approvalResult: data.output || '(no output)' } : m,
+        ),
+      )
+    } catch {
+      setMessages((prev) =>
+        prev.map((m, i) =>
+          i === msgIdx ? { ...m, approvalRunning: false, approvalResult: 'Execution request failed.' } : m,
+        ),
+      )
+    }
+  }
+
+  async function sendMessage(overrideText, baseMessages = null) {
     const text = (overrideText ?? input).trim()
     if (!text || streaming) return
 
     let convId = activeId
-    if (!convId) {
-      const res = await fetch('/api/conversations', { method: 'POST' })
-      const conv = await res.json()
-      convId = conv.id
-      setConversations((prev) => [conv, ...prev])
-      setActiveId(convId)
-    }
+    if (!convId) convId = await createNewChat()
 
     if (!overrideText) setInput('')
+    setEditingIdx(null)
     setStreaming(true)
-    setMessages((prev) => [
-      ...prev,
+
+    const initial = baseMessages ?? messages
+    setMessages([
+      ...initial,
       { role: 'user', content: text },
-      { role: 'assistant', content: '', tools: [] },
+      { role: 'assistant', content: '', tools: [], sources: [] },
     ])
 
     const controller = new AbortController()
     abortRef.current = controller
+    const activeModel = provider === 'cloud' && cloudEnabled ? cloudModel : selectedModel
 
     try {
       const res = await fetch('/api/chat', {
@@ -149,8 +282,8 @@ export default function App() {
         body: JSON.stringify({
           conversation_id: convId,
           message: text,
-          model: selectedModel,
-          provider: 'ollama',
+          model: activeModel,
+          provider,
           use_tools: useTools,
           force_web_search: forceWeb,
         }),
@@ -172,9 +305,18 @@ export default function App() {
           const evt = JSON.parse(part.slice(6))
           setMessages((prev) => {
             const next = [...prev]
-            const last = { ...next[next.length - 1] }
-            if (evt.type === 'token') {
+            const lastIdx = next.length - 1
+            const last = { ...next[lastIdx] }
+            if (evt.type === 'user_saved' && next.length >= 2) {
+              next[next.length - 2] = { ...next[next.length - 2], id: evt.message_id }
+            } else if (evt.type === 'saved') {
+              last.id = evt.message_id
+            } else if (evt.type === 'token') {
               last.content += evt.content
+            } else if (evt.type === 'sources') {
+              last.sources = evt.sources || []
+            } else if (evt.type === 'approval_required') {
+              last.approval = { tool: evt.tool, input: evt.input }
             } else if (evt.type === 'tool_call') {
               last.tools = [...(last.tools || []), { tool: evt.tool, input: evt.input, output: '' }]
             } else if (evt.type === 'tool_result') {
@@ -184,12 +326,12 @@ export default function App() {
             } else if (evt.type === 'error') {
               last.content += `\n\n**Error:** ${evt.content}`
             }
-            next[next.length - 1] = last
+            next[lastIdx] = last
             return next
           })
         }
       }
-      loadConversations()
+      loadConversations(searchQuery)
     } catch (err) {
       if (err.name !== 'AbortError') {
         setMessages((prev) => {
@@ -205,27 +347,124 @@ export default function App() {
     }
   }
 
+  async function saveEditAndResend(idx) {
+    const newText = editDraft.trim()
+    const target = messages[idx]
+    if (!newText || !activeId) return
+    if (target.id) {
+      await fetch(`/api/conversations/${activeId}/truncate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from_message_id: target.id }),
+      })
+    }
+    const kept = messages.slice(0, idx)
+    await sendMessage(newText, kept)
+  }
+
+  async function regenerateFrom(idx) {
+    let userIdx = idx - 1
+    while (userIdx >= 0 && messages[userIdx].role !== 'user') userIdx--
+    if (userIdx < 0 || !activeId) return
+    const userMsg = messages[userIdx]
+    if (userMsg.id) {
+      await fetch(`/api/conversations/${activeId}/truncate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from_message_id: userMsg.id }),
+      })
+    }
+    const kept = messages.slice(0, userIdx)
+    await sendMessage(userMsg.content, kept)
+  }
+
   return (
-    <div className="layout">
+    <div
+      className="layout"
+      onDragOver={(e) => {
+        e.preventDefault()
+        setDragActive(true)
+      }}
+      onDragLeave={() => setDragActive(false)}
+      onDrop={handleDrop}
+    >
+      {dragActive && (
+        <div className="drop-overlay">
+          <FileUp size={36} />
+          <div>Drop PDF, DOCX, CSV, or TXT to attach to this chat</div>
+        </div>
+      )}
+
       <aside className="sidebar">
         <button className="new-chat-btn" onClick={createNewChat}>
           <Plus size={16} /> New Chat
         </button>
+
+        <div className="search-box">
+          <Search size={13} />
+          <input
+            placeholder="Search chats..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+          {searchQuery && (
+            <button className="icon-btn" onClick={() => setSearchQuery('')}>
+              <X size={12} />
+            </button>
+          )}
+        </div>
+
         <div className="conv-list">
-          {conversations.map((c) => (
-            <div
-              key={c.id}
-              className={`conv-item ${c.id === activeId ? 'active' : ''}`}
-              onClick={() => selectConversation(c.id)}
-            >
-              <span className="conv-title">{c.title}</span>
-              <button className="icon-btn" onClick={(e) => removeConversation(e, c.id)}>
-                <Trash2 size={14} />
-              </button>
+          {groupedConvs.map(([group, items]) => (
+            <div key={group} className="conv-group">
+              <div className="conv-group-label">{group}</div>
+              {items.map((c) => (
+                <div
+                  key={c.id}
+                  className={`conv-item ${c.id === activeId ? 'active' : ''}`}
+                  onClick={() => selectConversation(c.id)}
+                >
+                  {renamingId === c.id ? (
+                    <input
+                      autoFocus
+                      className="rename-input"
+                      value={renameDraft}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onBlur={() => commitRename(c.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitRename(c.id)
+                        if (e.key === 'Escape') setRenamingId(null)
+                      }}
+                    />
+                  ) : (
+                    <span className="conv-title">{c.title}</span>
+                  )}
+                  <div className="conv-actions">
+                    <button className="icon-btn" onClick={(e) => startRename(e, c)} title="Rename">
+                      <Pencil size={12} />
+                    </button>
+                    <button className="icon-btn" onClick={(e) => removeConversation(e, c.id)} title="Delete">
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           ))}
         </div>
-        {uploadStatus && <div style={{ fontSize: 12, color: '#8b949e' }}>{uploadStatus}</div>}
+
+        {chatDocs.length > 0 && (
+          <div className="docs-panel">
+            <div className="conv-group-label">Chat Documents</div>
+            {chatDocs.map((d) => (
+              <div key={d.source} className="doc-chip">
+                <FileText size={12} /> <span>{d.source}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        {uploadStatus && <div className="upload-status">{uploadStatus}</div>}
       </aside>
 
       <main className="main">
@@ -234,17 +473,34 @@ export default function App() {
             <Bot size={18} /> Local AI Agent
           </div>
           <div className="controls">
-            <select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}>
-              {models.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
+            <button
+              className={`pill-btn ${provider === 'cloud' ? 'active' : ''}`}
+              disabled={!cloudEnabled}
+              onClick={() => setProvider((p) => (p === 'ollama' ? 'cloud' : 'ollama'))}
+              title={
+                cloudEnabled
+                  ? `Switch between Local Ollama and Cloud (${cloudModel})`
+                  : 'Set CLOUD_API_BASE, CLOUD_API_KEY, and CLOUD_MODEL to enable Cloud mode'
+              }
+            >
+              <Cloud size={13} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              {provider === 'cloud' ? `Cloud` : 'Local'}
+            </button>
+
+            {provider === 'ollama' && (
+              <select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}>
+                {models.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <button
               className={`pill-btn ${useTools ? 'active' : ''}`}
               onClick={() => setUseTools((v) => !v)}
-              title="Enable Web Search, Python Runner, and Document Search"
+              title="Enable Web Search, Python Sandbox, and Per-Chat RAG"
             >
               <Wrench size={13} style={{ marginRight: 4, verticalAlign: 'middle' }} />
               Tools: {useTools ? 'ON' : 'OFF'}
@@ -259,55 +515,128 @@ export default function App() {
             </button>
             <button className="pill-btn" onClick={() => fileInputRef.current?.click()}>
               <FileUp size={13} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-              Upload Doc
+              Upload
             </button>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".txt,.md,.pdf"
+              accept=".txt,.md,.pdf,.docx,.csv"
               hidden
-              onChange={handleUpload}
+              onChange={(e) => {
+                uploadFile(e.target.files?.[0])
+                e.target.value = ''
+              }}
             />
           </div>
         </header>
 
         <section className="messages">
           {messages.length === 0 && (
-            <div style={{ color: '#8b949e', textAlign: 'center', marginTop: 70 }}>
+            <div style={{ color: '#8b949e', textAlign: 'center', marginTop: 64 }}>
               <h2>Ask anything</h2>
               <p style={{ marginTop: 8 }}>
-                Powered by Ollama ({selectedModel}) with Live Web Search, Code Generation, and RAG.
+                Drop PDF, DOCX, CSV, or TXT files anywhere • Supports LaTeX math &amp; syntax-highlighted code.
               </p>
               <div className="starter-grid">
                 <button className="starter-chip" onClick={() => sendMessage('What is the current USD to INR rate?')}>
                   What is the current USD to INR rate?
                 </button>
-                <button className="starter-chip" onClick={() => sendMessage('Write a Python function for binary search')}>
-                  Write a Python function for binary search
+                <button className="starter-chip" onClick={() => sendMessage('Explain the quadratic formula with LaTeX')}>
+                  Explain the quadratic formula with LaTeX
                 </button>
-                <button className="starter-chip" onClick={() => sendMessage('Search latest AI news today')}>
-                  Search latest AI news today
+                <button className="starter-chip" onClick={() => sendMessage('Write a Python binary search function')}>
+                  Write a Python binary search function
                 </button>
               </div>
             </div>
           )}
 
           {messages.map((m, idx) => (
-            <div key={idx} className={`msg ${m.role}`}>
+            <div key={m.id || idx} className={`msg ${m.role}`}>
               {m.tools?.map((t, ti) => (
                 <div key={ti} className="tool-box">
                   <strong>Tool: {t.tool}</strong> — <code>{t.input}</code>
                   {t.output ? (
-                    <div style={{ marginTop: 4 }}>{t.output.slice(0, 220)}...</div>
+                    <div style={{ marginTop: 4 }}>{t.output.slice(0, 220)}</div>
                   ) : (
-                    <div style={{ marginTop: 4 }}>Searching...</div>
+                    <div style={{ marginTop: 4 }}>Running...</div>
                   )}
                 </div>
               ))}
-              <div className="bubble">
-                <ReactMarkdown components={{ code: CodeBlock }}>
-                  {m.content || (streaming && idx === messages.length - 1 ? 'Thinking...' : '')}
-                </ReactMarkdown>
+
+              {editingIdx === idx ? (
+                <div className="edit-box">
+                  <textarea value={editDraft} onChange={(e) => setEditDraft(e.target.value)} rows={2} />
+                  <div className="edit-actions">
+                    <button className="pill-btn active" onClick={() => saveEditAndResend(idx)}>
+                      Save &amp; Resend
+                    </button>
+                    <button className="pill-btn" onClick={() => setEditingIdx(null)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="bubble">
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm, remarkMath]}
+                    rehypePlugins={[rehypeKatex, rehypeHighlight]}
+                    components={{ pre: PreBlock }}
+                  >
+                    {m.content || (streaming && idx === messages.length - 1 ? 'Thinking...' : '')}
+                  </ReactMarkdown>
+
+                  {m.approval && (
+                    <div className="approval-box">
+                      <button
+                        className="pill-btn active"
+                        disabled={m.approvalRunning}
+                        onClick={() => approveAndRunCode(idx, m.approval.input)}
+                      >
+                        <Play size={12} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                        {m.approvalRunning ? 'Running...' : 'Run Code in Sandbox'}
+                      </button>
+                      {m.approvalResult && <pre className="approval-output">{m.approvalResult}</pre>}
+                    </div>
+                  )}
+
+                  {m.sources?.length > 0 && (
+                    <div className="sources-row">
+                      {m.sources.map((s, si) => (
+                        <a
+                          key={si}
+                          className="source-chip"
+                          href={s.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={s.title}
+                        >
+                          <ExternalLink size={11} /> {s.domain || s.title}
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="msg-actions">
+                {m.role === 'user' && !streaming && (
+                  <button
+                    className="icon-btn"
+                    title="Edit message"
+                    onClick={() => {
+                      setEditingIdx(idx)
+                      setEditDraft(m.content)
+                    }}
+                  >
+                    <Pencil size={13} /> Edit
+                  </button>
+                )}
+                {m.role === 'assistant' && !streaming && idx === messages.length - 1 && (
+                  <button className="icon-btn" title="Regenerate answer" onClick={() => regenerateFrom(idx)}>
+                    <RotateCcw size={13} /> Regenerate
+                  </button>
+                )}
               </div>
             </div>
           ))}

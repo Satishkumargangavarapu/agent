@@ -6,7 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 from typing import AsyncIterator
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -18,7 +18,6 @@ from .config import (
     DEFAULT_MODEL,
     OLLAMA_BASE_URL,
     OLLAMA_KEEP_ALIVE,
-    OLLAMA_MAX_TOKENS,
     OLLAMA_NUM_CTX,
     OLLAMA_NUM_THREAD,
 )
@@ -26,17 +25,20 @@ from .llm_client import _get_client, list_local_models
 from .memory import (
     create_conversation,
     delete_conversation,
+    delete_messages_from,
     get_messages,
     init_db,
+    list_chat_docs,
     list_conversations,
+    update_conversation_title,
 )
 from .rag import ingest_document
 from .self_learn import get_self_learn_status
+from .tools.code_exec import run_python
 
 
 async def _warmup_ollama() -> None:
     try:
-        # Match chat_stream options exactly so Ollama doesn't reload the model on the first user turn
         await _get_client().post(
             f"{OLLAMA_BASE_URL.rstrip('/')}/api/chat",
             json={
@@ -84,6 +86,19 @@ class ChatRequest(BaseModel):
     provider: str = "ollama"
     use_tools: bool = True
     force_web_search: bool = False
+    auto_approve_code: bool = False
+
+
+class RenameRequest(BaseModel):
+    title: str
+
+
+class TruncateRequest(BaseModel):
+    from_message_id: int
+
+
+class RunPythonRequest(BaseModel):
+    code: str
 
 
 @app.get("/api/health")
@@ -108,8 +123,8 @@ async def models() -> dict[str, object]:
 
 
 @app.get("/api/conversations")
-async def get_conversations() -> list[dict]:
-    return list_conversations()
+async def get_conversations(q: str = Query(default="")) -> list[dict]:
+    return list_conversations(search=q)
 
 
 @app.post("/api/conversations")
@@ -117,9 +132,26 @@ async def new_conversation() -> dict:
     return create_conversation()
 
 
+@app.patch("/api/conversations/{conv_id}")
+async def rename_conversation(conv_id: str, req: RenameRequest) -> dict[str, object]:
+    update_conversation_title(conv_id, req.title)
+    return {"id": conv_id, "title": req.title.strip()[:80] or "New Chat"}
+
+
 @app.get("/api/conversations/{conv_id}/messages")
 async def conversation_messages(conv_id: str) -> list[dict]:
     return get_messages(conv_id)
+
+
+@app.post("/api/conversations/{conv_id}/truncate")
+async def truncate_conversation(conv_id: str, req: TruncateRequest) -> dict[str, int]:
+    deleted = delete_messages_from(conv_id, req.from_message_id)
+    return {"deleted": deleted}
+
+
+@app.get("/api/conversations/{conv_id}/docs")
+async def conversation_docs(conv_id: str) -> list[dict]:
+    return list_chat_docs(conv_id)
 
 
 @app.delete("/api/conversations/{conv_id}")
@@ -129,12 +161,21 @@ async def remove_conversation(conv_id: str) -> dict[str, bool]:
 
 
 @app.post("/api/upload")
-async def upload_document(file: UploadFile = File(...)) -> dict[str, object]:
+async def upload_document(
+    file: UploadFile = File(...),
+    conversation_id: str = Form(default=""),
+) -> dict[str, object]:
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file")
-    count = await ingest_document(file.filename or "uploaded.txt", raw)
-    return {"filename": file.filename, "chunks_indexed": count}
+    count = await ingest_document(file.filename or "uploaded.txt", raw, conversation_id=conversation_id)
+    return {"filename": file.filename, "chunks_indexed": count, "conversation_id": conversation_id}
+
+
+@app.post("/api/tools/run_python")
+async def execute_approved_python(req: RunPythonRequest) -> dict[str, str]:
+    output = await run_python(req.code)
+    return {"output": output}
 
 
 @app.post("/api/chat")
@@ -148,6 +189,7 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                 provider=req.provider,
                 use_tools=req.use_tools,
                 force_web_search=req.force_web_search,
+                auto_approve_code=req.auto_approve_code,
             ):
                 yield f"data: {json.dumps(event)}\n\n"
         except Exception as exc:

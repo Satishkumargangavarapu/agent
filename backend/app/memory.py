@@ -1,4 +1,4 @@
-"""SQLite persistence for conversations, messages, and RAG vector chunks."""
+"""SQLite persistence for conversations, messages, summaries, and per-chat RAG chunks."""
 
 from __future__ import annotations
 
@@ -17,6 +17,12 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def init_db() -> None:
     with _connect() as conn:
         conn.executescript(
@@ -24,6 +30,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS messages (
@@ -31,80 +38,171 @@ def init_db() -> None:
                 conversation_id TEXT NOT NULL,
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
+                sources TEXT NOT NULL DEFAULT '[]',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS doc_chunks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL,
                 content TEXT NOT NULL,
                 embedding TEXT NOT NULL
             );
             """
         )
+        # Safe migrations for pre-existing databases
+        _ensure_column(conn, "conversations", "summary", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "messages", "sources", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "doc_chunks", "conversation_id", "TEXT NOT NULL DEFAULT ''")
 
 
 def create_conversation(title: str = "New Chat") -> dict[str, Any]:
     conv_id = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute("INSERT INTO conversations (id, title) VALUES (?, ?)", (conv_id, title))
-        row = conn.execute("SELECT id, title, created_at FROM conversations WHERE id = ?", (conv_id,)).fetchone()
+        row = conn.execute(
+            "SELECT id, title, summary, created_at FROM conversations WHERE id = ?", (conv_id,)
+        ).fetchone()
     return dict(row)
 
 
-def list_conversations() -> list[dict[str, Any]]:
+def get_conversation(conv_id: str) -> dict[str, Any] | None:
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT id, title, created_at FROM conversations ORDER BY created_at DESC"
-        ).fetchall()
+        row = conn.execute(
+            "SELECT id, title, summary, created_at FROM conversations WHERE id = ?", (conv_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def list_conversations(search: str = "") -> list[dict[str, Any]]:
+    q = search.strip()
+    with _connect() as conn:
+        if q:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT c.id, c.title, c.summary, c.created_at
+                FROM conversations c
+                LEFT JOIN messages m ON m.conversation_id = c.id
+                WHERE c.title LIKE ? OR m.content LIKE ?
+                ORDER BY c.created_at DESC
+                """,
+                (f"%{q}%", f"%{q}%"),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, title, summary, created_at FROM conversations ORDER BY created_at DESC"
+            ).fetchall()
     return [dict(r) for r in rows]
 
 
 def update_conversation_title(conv_id: str, title: str) -> None:
+    clean = title.strip()[:80] or "New Chat"
     with _connect() as conn:
-        conn.execute("UPDATE conversations SET title = ? WHERE id = ?", (title[:80], conv_id))
+        conn.execute("UPDATE conversations SET title = ? WHERE id = ?", (clean, conv_id))
+
+
+def update_conversation_summary(conv_id: str, summary: str) -> None:
+    with _connect() as conn:
+        conn.execute("UPDATE conversations SET summary = ? WHERE id = ?", (summary[:1500], conv_id))
 
 
 def delete_conversation(conv_id: str) -> None:
     with _connect() as conn:
         conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
+        conn.execute("DELETE FROM doc_chunks WHERE conversation_id = ?", (conv_id,))
         conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
 
 
-def add_message(conv_id: str, role: str, content: str) -> None:
+def add_message(
+    conv_id: str,
+    role: str,
+    content: str,
+    sources: list[dict[str, str]] | None = None,
+) -> int:
+    sources_json = json.dumps(sources or [])
     with _connect() as conn:
-        conn.execute(
-            "INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)",
-            (conv_id, role, content),
+        cur = conn.execute(
+            "INSERT INTO messages (conversation_id, role, content, sources) VALUES (?, ?, ?, ?)",
+            (conv_id, role, content, sources_json),
         )
+        return int(cur.lastrowid or 0)
 
 
 def get_messages(conv_id: str, limit: int = 50) -> list[dict[str, Any]]:
     with _connect() as conn:
         rows = conn.execute(
             """
-            SELECT role, content, created_at FROM messages
+            SELECT id, role, content, sources, created_at FROM messages
             WHERE conversation_id = ?
             ORDER BY id DESC LIMIT ?
             """,
             (conv_id, limit),
         ).fetchall()
-    return [dict(r) for r in reversed(rows)]
+    out: list[dict[str, Any]] = []
+    for r in reversed(rows):
+        d = dict(r)
+        try:
+            d["sources"] = json.loads(d.get("sources") or "[]")
+        except Exception:
+            d["sources"] = []
+        out.append(d)
+    return out
 
 
-def store_doc_chunks(source: str, chunks: list[str], embeddings: list[list[float]]) -> int:
+def delete_messages_from(conv_id: str, message_id: int) -> int:
+    """Delete a message and every message after it (used for edit & regenerate)."""
+    with _connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM messages WHERE conversation_id = ? AND id >= ?",
+            (conv_id, message_id),
+        )
+        return cur.rowcount
+
+
+def store_doc_chunks(
+    source: str,
+    chunks: list[str],
+    embeddings: list[list[float]],
+    conversation_id: str = "",
+) -> int:
     with _connect() as conn:
         for chunk, emb in zip(chunks, embeddings):
             conn.execute(
-                "INSERT INTO doc_chunks (source, content, embedding) VALUES (?, ?, ?)",
-                (source, chunk, json.dumps(emb)),
+                "INSERT INTO doc_chunks (conversation_id, source, content, embedding) VALUES (?, ?, ?, ?)",
+                (conversation_id, source, chunk, json.dumps(emb)),
             )
     return len(chunks)
 
 
-def search_doc_chunks(query_emb: list[float], top_k: int = 4) -> list[dict[str, Any]]:
+def list_chat_docs(conversation_id: str) -> list[dict[str, Any]]:
     with _connect() as conn:
-        rows = conn.execute("SELECT source, content, embedding FROM doc_chunks").fetchall()
+        rows = conn.execute(
+            """
+            SELECT source, COUNT(*) as chunks
+            FROM doc_chunks
+            WHERE conversation_id = ?
+            GROUP BY source
+            ORDER BY source
+            """,
+            (conversation_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def search_doc_chunks(
+    query_emb: list[float],
+    top_k: int = 4,
+    conversation_id: str = "",
+) -> list[dict[str, Any]]:
+    with _connect() as conn:
+        if conversation_id:
+            rows = conn.execute(
+                "SELECT source, content, embedding FROM doc_chunks WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT source, content, embedding FROM doc_chunks").fetchall()
     if not rows:
         return []
 

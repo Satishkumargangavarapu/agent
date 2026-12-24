@@ -1,4 +1,4 @@
-"""Low-latency ReAct Agent loop with automatic web-search routing and clean history."""
+"""ReAct Agent loop: token-budgeted rolling memory, smart search classifier, citations, and safe tool approval."""
 
 from __future__ import annotations
 
@@ -8,13 +8,19 @@ import json
 import re
 from typing import Any, AsyncIterator
 
-from .config import MAX_HISTORY_CHARS, MAX_HISTORY_MESSAGES
+from .config import MAX_HISTORY_MESSAGES, MAX_INPUT_TOKEN_BUDGET
 from .llm_client import chat_stream
-from .memory import add_message, get_messages, update_conversation_title
+from .memory import (
+    add_message,
+    get_conversation,
+    get_messages,
+    update_conversation_summary,
+    update_conversation_title,
+)
 from .rag import search_docs
 from .self_learn import record_learned_example
 from .tools.code_exec import run_python
-from .tools.web_search import clean_search_query, web_search
+from .tools.web_search import clean_search_query, web_search_structured
 
 SYSTEM_PROMPT = (
     "You are a clear, patient, expert AI tutor and assistant.\n"
@@ -23,25 +29,47 @@ SYSTEM_PROMPT = (
     "2. Explain step by step using short Markdown headings (###) and bullet points.\n"
     "3. Include a simple example or analogy so a beginner can understand.\n"
     "4. For code, give complete commented code, then briefly explain how it works and show sample output.\n"
+    "5. For math formulas, use LaTeX ($...$ inline, $$...$$ display).\n"
     "Tools: web_search(query), run_python(code), search_docs(query).\n"
     'If a tool is needed, reply ONLY:\n```tool\n{"tool":"<name>","input":"<arg>"}\n```'
 )
 
 TOOL_PATTERN = re.compile(r"```(?:tool|json)?\s*(\{.*?\})\s*```", re.DOTALL)
-LIVE_INTENT_PATTERN = re.compile(
+
+# Phrases that falsely contain words like "rate" or "current" in technical/academic questions
+FALSE_LIVE_PATTERN = re.compile(
     r"\b("
-    r"search|look\s*up|google|find\s+online|check\s+web|web\s+search|"
-    r"current|currently|today|now|latest|live|recent|recently|real[- ]?time|"
-    r"price|rate|exchange|dollar|usd|inr|eur|gbp|rupee|bitcoin|btc|eth|stock|"
-    r"weather|forecast|news|score|standings|election|president|ceo|version|"
-    r"who\s+is|who\s+won|what\s+happened|2025|2026|2027"
+    r"learning\s+rate|frame\s+rate|heart\s+rate|sample\s+rate|refresh\s+rate|"
+    r"bit\s+rate|baud\s+rate|hash\s+rate|error\s+rate|bounce\s+rate|rate\s+limit\w*|"
+    r"rate\s+of\s+change|decay\s+rate|dropout\s+rate|"
+    r"electric\s+current|direct\s+current|alternating\s+current|eddy\s+current|"
+    r"current\s+(?:directory|folder|file|line|branch|node|state|function|class|index|element|thread|process|value\s+of\s+[a-z])\b|"
+    r"exchange\s+sort|current\s+loop"
     r")\b",
     re.IGNORECASE,
 )
-CODE_INTENT_PATTERN = re.compile(
-    r"\b(write|generate|create|code|function|script|program|algorithm|fix|debug|refactor)\b",
+
+EXPLICIT_SEARCH_PATTERN = re.compile(
+    r"\b(search|look\s*up|google|find\s+online|check\s+web|web\s+search|latest\s+news)\b",
     re.IGNORECASE,
 )
+
+LIVE_REAL_WORLD_PATTERN = re.compile(
+    r"\b("
+    r"today|right\s+now|latest|live\s+score|weather|forecast|news|standings|election|"
+    r"exchange\s+rate|usd|inr|eur|gbp|dollar|rupee|bitcoin|btc|eth|crypto|stock\s+price|"
+    r"price\s+of|who\s+is\s+the\s+current|who\s+won|what\s+happened|"
+    r"current\s+(?:usd|inr|eur|gbp|dollar|rupee|price|rate|weather|ceo|president|pm|prime\s+minister|version|score|time|date)|"
+    r"2025|2026|2027"
+    r")\b",
+    re.IGNORECASE,
+)
+
+CODE_INTENT_PATTERN = re.compile(
+    r"\b(write|generate|create|code|function|script|program|algorithm|fix|debug|refactor|implement)\b",
+    re.IGNORECASE,
+)
+
 UNCERTAINTY_PATTERN = re.compile(
     r"\b("
     r"i don'?t know|i do not know|not sure|no access to real[- ]?time|"
@@ -51,7 +79,6 @@ UNCERTAINTY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Hold strong references to background self-learn tasks so Python doesn't GC them mid-run
 _BG_TASKS: set[asyncio.Task[Any]] = set()
 
 
@@ -61,17 +88,22 @@ def _schedule_learn(question: str, search_results: str, answer: str) -> None:
     task.add_done_callback(_BG_TASKS.discard)
 
 
+def estimate_tokens(text: str) -> int:
+    """Fast character-based token estimate (~4 chars/token for English/code)."""
+    return max(1, (len(text) + 3) // 4) if text else 0
+
+
 def needs_live_web_search(text: str) -> bool:
-    """Detect queries that require real-time web data instead of stale model weights."""
-    if CODE_INTENT_PATTERN.search(text) and not re.search(
-        r"\b(search|current|today|latest|live|price|rate|news|2025|2026|2027)\b", text, re.IGNORECASE
-    ):
+    """Smarter classifier avoiding false positives like 'learning rate' or 'electric current'."""
+    if EXPLICIT_SEARCH_PATTERN.search(text):
+        return True
+    cleaned = FALSE_LIVE_PATTERN.sub("", text)
+    if CODE_INTENT_PATTERN.search(cleaned) and not LIVE_REAL_WORLD_PATTERN.search(cleaned):
         return False
-    return bool(LIVE_INTENT_PATTERN.search(text))
+    return bool(LIVE_REAL_WORLD_PATTERN.search(cleaned))
 
 
 def _could_be_tool_prefix(stripped: str) -> bool:
-    """Only buffer if the output prefix could still be ```tool or {"tool" — never buffer ```python/code."""
     for target in ("```tool", '{"tool"'):
         if len(stripped) <= len(target):
             if target.startswith(stripped):
@@ -82,37 +114,85 @@ def _could_be_tool_prefix(stripped: str) -> bool:
 
 
 def looks_uncertain(text: str) -> bool:
-    """Detect when the LLM admits it doesn't know so we can auto-fallback to web_search."""
     return bool(UNCERTAINTY_PATTERN.search(text))
 
 
-def _trim_history(history: list[dict[str, Any]], max_msgs: int = MAX_HISTORY_MESSAGES) -> list[dict[str, str]]:
-    """Keep recent turns within MAX_HISTORY_CHARS and drop orphan consecutive user messages."""
+def _clean_history(history: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Normalize roles by collapsing consecutive user turns and dropping dangling user tail."""
     cleaned: list[dict[str, str]] = []
     for msg in history:
         role = msg.get("role")
         content = (msg.get("content") or "").strip()
         if not content or role not in {"user", "assistant"}:
             continue
-        # Merge/replace orphan consecutive user turns (e.g. from an aborted stream)
         if cleaned and cleaned[-1]["role"] == role == "user":
             cleaned[-1] = {"role": role, "content": content}
         else:
             cleaned.append({"role": role, "content": content})
-
-    # Ensure history doesn't end with an unanswered user turn right before we append the new one
     if cleaned and cleaned[-1]["role"] == "user":
         cleaned.pop()
+    return cleaned
 
+
+def _compact_summary(existing: str, dropped_msgs: list[dict[str, str]]) -> str:
+    """Build a fast zero-LLM-overhead rolling summary of older turns that fell outside token budget."""
+    bullets: list[str] = []
+    if existing.strip():
+        bullets.append(existing.strip())
+    for m in dropped_msgs:
+        snippet = " ".join(m["content"].split())[:140]
+        label = "User" if m["role"] == "user" else "Assistant"
+        bullets.append(f"- {label}: {snippet}")
+    joined = "\n".join(bullets)
+    return joined[-1200:]
+
+
+def _trim_history(
+    history: list[dict[str, Any]],
+    token_budget: int = MAX_INPUT_TOKEN_BUDGET,
+) -> list[dict[str, str]]:
+    cleaned = _clean_history(history)
     trimmed: list[dict[str, str]] = []
-    total_chars = 0
-    for msg in reversed(cleaned[-max_msgs:]):
-        if total_chars + len(msg["content"]) > MAX_HISTORY_CHARS and trimmed:
+    used = 0
+    for msg in reversed(cleaned):
+        cost = estimate_tokens(msg["content"]) + 4
+        if used + cost > token_budget and trimmed:
             break
         trimmed.append(msg)
-        total_chars += len(msg["content"])
+        used += cost
     trimmed.reverse()
     return trimmed
+
+
+def _build_context_window(
+    conv_id: str,
+    history: list[dict[str, Any]],
+    token_budget: int = MAX_INPUT_TOKEN_BUDGET,
+) -> tuple[str, list[dict[str, str]]]:
+    """Keep recent turns within token_budget and fold overflowed older turns into a rolling summary."""
+    cleaned = _clean_history(history)
+    conv = get_conversation(conv_id)
+    summary = (conv or {}).get("summary", "") or ""
+
+    kept: list[dict[str, str]] = []
+    used = estimate_tokens(SYSTEM_PROMPT) + estimate_tokens(summary)
+    split_idx = len(cleaned)
+    for idx in range(len(cleaned) - 1, -1, -1):
+        msg = cleaned[idx]
+        cost = estimate_tokens(msg["content"]) + 4
+        if used + cost > token_budget and kept:
+            break
+        kept.append(msg)
+        used += cost
+        split_idx = idx
+    kept.reverse()
+
+    if split_idx > 0:
+        dropped = cleaned[:split_idx]
+        summary = _compact_summary(summary, dropped)
+        update_conversation_summary(conv_id, summary)
+
+    return summary, kept
 
 
 def _extract_tool_call(text: str) -> dict[str, Any] | None:
@@ -130,17 +210,17 @@ def _extract_tool_call(text: str) -> dict[str, Any] | None:
     return None
 
 
-async def _execute_tool(name: str, tool_input: str) -> str:
+async def _execute_tool(name: str, tool_input: str, conv_id: str = "") -> tuple[str, list[dict[str, str]]]:
     try:
         if name == "web_search":
-            return await web_search(tool_input)
+            return await web_search_structured(tool_input)
         if name == "run_python":
-            return await run_python(tool_input)
+            return await run_python(tool_input), []
         if name == "search_docs":
-            return await search_docs(tool_input)
-        return f"Unknown tool: {name}"
+            return await search_docs(tool_input, conversation_id=conv_id), []
+        return f"Unknown tool: {name}", []
     except Exception as exc:
-        return f"Tool '{name}' failed: {exc}"
+        return f"Tool '{name}' failed: {exc}", []
 
 
 async def _stream_grounded_web_answer(
@@ -153,11 +233,12 @@ async def _stream_grounded_web_answer(
 ) -> AsyncIterator[dict[str, Any]]:
     query = clean_search_query(user_message)
     yield {"type": "tool_call", "tool": "web_search", "input": query}
-    search_results = await _execute_tool("web_search", query)
+    search_results, sources = await _execute_tool("web_search", query, conv_id=conv_id)
     yield {"type": "tool_result", "tool": "web_search", "output": search_results[:500]}
+    if sources:
+        yield {"type": "sources", "sources": sources}
 
     today = datetime.now().strftime("%Y-%m-%d")
-    # Reuse the same SYSTEM_PROMPT prefix so Ollama keeps the KV cache warm across turns
     grounded_messages: list[dict[str, str]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
@@ -181,7 +262,8 @@ async def _stream_grounded_web_answer(
 
     final_answer = "".join(chunks).strip()
     if final_answer:
-        add_message(conv_id, "assistant", final_answer)
+        msg_id = add_message(conv_id, "assistant", final_answer, sources=sources)
+        yield {"type": "saved", "message_id": msg_id}
         if not search_results.startswith(("Web search failed", "No web results found")):
             _schedule_learn(user_message, search_results, final_answer)
     yield {"type": "done"}
@@ -194,11 +276,13 @@ async def run_agent_stream(
     provider: str = "ollama",
     use_tools: bool = True,
     force_web_search: bool = False,
+    auto_approve_code: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     history = get_messages(conv_id, limit=MAX_HISTORY_MESSAGES)
     is_first_turn = len(history) == 0
 
-    add_message(conv_id, "user", user_message)
+    user_msg_id = add_message(conv_id, "user", user_message)
+    yield {"type": "user_saved", "message_id": user_msg_id}
     if is_first_turn:
         update_conversation_title(conv_id, user_message.strip()[:50] or "New Chat")
 
@@ -207,12 +291,16 @@ async def run_agent_stream(
             yield evt
         return
 
+    summary, window_msgs = _build_context_window(conv_id, history, token_budget=MAX_INPUT_TOKEN_BUDGET)
     sys_prompt = SYSTEM_PROMPT if use_tools else "You are a helpful, accurate AI assistant. Answer in Markdown."
     messages: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
-    messages.extend(_trim_history(history))
+    if summary:
+        messages.append({"role": "system", "content": f"Earlier conversation summary:\n{summary}"})
+    messages.extend(window_msgs)
     messages.append({"role": "user", "content": user_message})
 
     max_tool_steps = 3 if use_tools else 0
+    collected_sources: list[dict[str, str]] = []
 
     for _ in range(max_tool_steps + 1):
         prefix_buf = ""
@@ -242,14 +330,16 @@ async def run_agent_stream(
                 return
 
             if full_text.strip():
-                add_message(conv_id, "assistant", full_text)
+                msg_id = add_message(conv_id, "assistant", full_text, sources=collected_sources)
+                yield {"type": "saved", "message_id": msg_id}
             yield {"type": "done"}
             return
 
         call = _extract_tool_call(full_text)
         if not call:
             if full_text.strip():
-                add_message(conv_id, "assistant", full_text)
+                msg_id = add_message(conv_id, "assistant", full_text, sources=collected_sources)
+                yield {"type": "saved", "message_id": msg_id}
             if prefix_buf:
                 yield {"type": "token", "content": prefix_buf}
             yield {"type": "done"}
@@ -257,9 +347,22 @@ async def run_agent_stream(
 
         tool_name = str(call["tool"])
         tool_input = str(call["input"])
-        yield {"type": "tool_call", "tool": tool_name, "input": tool_input}
 
-        result = await _execute_tool(tool_name, tool_input)
+        # Require explicit user confirmation before executing Python code
+        if tool_name == "run_python" and not auto_approve_code:
+            msg_text = f"I'd like to run this Python snippet in the sandbox — click **Run Code** below to execute it:\n\n```python\n{tool_input}\n```"
+            yield {"type": "approval_required", "tool": "run_python", "input": tool_input}
+            yield {"type": "token", "content": msg_text}
+            msg_id = add_message(conv_id, "assistant", msg_text)
+            yield {"type": "saved", "message_id": msg_id}
+            yield {"type": "done"}
+            return
+
+        yield {"type": "tool_call", "tool": tool_name, "input": tool_input}
+        result, sources = await _execute_tool(tool_name, tool_input, conv_id=conv_id)
+        if sources:
+            collected_sources.extend(sources)
+            yield {"type": "sources", "sources": collected_sources}
         yield {"type": "tool_result", "tool": tool_name, "output": result[:500]}
 
         messages.append({"role": "assistant", "content": full_text})

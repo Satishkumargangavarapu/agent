@@ -14,21 +14,21 @@ DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "qwen2.5:3b")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
 
 # CPU / Latency tuning for Intel i5-8250U (4 physical cores) + 8 GB RAM.
-# num_ctx=2048 fits multi-turn history + full roadmaps/code without truncation;
-# matching options on warmup avoids Ollama reloading the model on the first chat.
-OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "2560"))
+# num_ctx=3072 with MAX_INPUT_TOKEN_BUDGET=1600 leaves ~1472 tokens for full replies.
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "3072"))
 OLLAMA_NUM_THREAD = int(os.getenv("OLLAMA_NUM_THREAD", "4"))
-OLLAMA_MAX_TOKENS = int(os.getenv("OLLAMA_MAX_TOKENS", "1536"))
+OLLAMA_MAX_TOKENS = int(os.getenv("OLLAMA_MAX_TOKENS", "1280"))
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
+MAX_INPUT_TOKEN_BUDGET = int(os.getenv("MAX_INPUT_TOKEN_BUDGET", "1600"))
 
-# Optional cloud OpenAI-compatible endpoint
+# Optional cloud OpenAI-compatible endpoint (e.g. Groq, OpenRouter, Gemini OpenAI compat)
 CLOUD_API_BASE = os.getenv("CLOUD_API_BASE", "")
 CLOUD_API_KEY = os.getenv("CLOUD_API_KEY", "")
 CLOUD_MODEL = os.getenv("CLOUD_MODEL", "")
 
 DB_PATH = Path(os.getenv("DB_PATH", str(DATA_DIR / "agent.db")))
-MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "8"))
-MAX_HISTORY_CHARS = int(os.getenv("MAX_HISTORY_CHARS", "4000"))
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "24"))
+MAX_HISTORY_CHARS = int(os.getenv("MAX_HISTORY_CHARS", "6000"))
 
 # Disabled by default on 8 GB RAM so nomic-embed-text doesn't evict the chat LLM from memory.
 AUTO_EMBED_LEARNED = os.getenv("AUTO_EMBED_LEARNED", "0") == "1"

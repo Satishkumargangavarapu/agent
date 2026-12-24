@@ -97,6 +97,9 @@ def pack_token_stream(texts: list[str], tokenizer) -> torch.Tensor:
     eos_id = tokenizer.token_to_id("<|endoftext|>")
     ids: list[int] = []
     for text in texts:
+        text = text.strip()
+        if not text:
+            continue
         encoded = tokenizer.encode(text).ids
         if encoded:
             ids.extend(encoded)
