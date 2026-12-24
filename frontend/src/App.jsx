@@ -122,7 +122,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    const timer = setTimeout(() => loadConversations(searchQuery), 200)
+    const timer = setTimeout(() => loadConversations(searchQuery), searchQuery ? 200 : 0)
     return () => clearTimeout(timer)
   }, [searchQuery])
 
@@ -135,7 +135,7 @@ export default function App() {
     const res = await fetch(url)
     const data = await res.json()
     setConversations(data)
-    if (!q.trim() && data.length > 0 && !activeId) {
+    if (!q.trim() && data.length > 0 && !activeIdRef.current) {
       selectConversation(data[0].id)
     }
   }
