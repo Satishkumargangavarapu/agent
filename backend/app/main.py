@@ -185,12 +185,17 @@ async def upload_document(
         count = await ingest_document(filename, raw, conversation_id=conversation_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    duplicate = count == -1
+    indexed = 0 if duplicate else count
     resp: dict[str, object] = {
         "filename": filename,
-        "chunks_indexed": count,
+        "chunks_indexed": indexed,
         "conversation_id": conversation_id,
     }
-    if count == 0 and filename.lower().endswith(".pdf"):
+    if duplicate:
+        resp["duplicate"] = True
+        resp["warning"] = "Duplicate file skipped (already indexed in this chat)."
+    elif indexed == 0 and filename.lower().endswith(".pdf"):
         resp["warning"] = "No extractable text found in PDF (it may be scanned or image-only)."
     return resp
 

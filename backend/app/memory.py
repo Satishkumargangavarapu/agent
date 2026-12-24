@@ -46,6 +46,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 conversation_id TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL,
+                content_hash TEXT NOT NULL DEFAULT '',
                 content TEXT NOT NULL,
                 embedding TEXT NOT NULL
             );
@@ -55,6 +56,7 @@ def init_db() -> None:
         _ensure_column(conn, "conversations", "summary", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "messages", "sources", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "doc_chunks", "conversation_id", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "doc_chunks", "content_hash", "TEXT NOT NULL DEFAULT ''")
 
 
 def create_conversation(title: str = "New Chat") -> dict[str, Any]:
@@ -160,17 +162,29 @@ def delete_messages_from(conv_id: str, message_id: int) -> int:
         return cur.rowcount
 
 
+def has_doc_hash(conversation_id: str, content_hash: str) -> bool:
+    if not content_hash:
+        return False
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM doc_chunks WHERE conversation_id = ? AND content_hash = ? LIMIT 1",
+            (conversation_id, content_hash),
+        ).fetchone()
+    return row is not None
+
+
 def store_doc_chunks(
     source: str,
     chunks: list[str],
     embeddings: list[list[float]],
     conversation_id: str = "",
+    content_hash: str = "",
 ) -> int:
     with _connect() as conn:
         for chunk, emb in zip(chunks, embeddings):
             conn.execute(
-                "INSERT INTO doc_chunks (conversation_id, source, content, embedding) VALUES (?, ?, ?, ?)",
-                (conversation_id, source, chunk, json.dumps(emb)),
+                "INSERT INTO doc_chunks (conversation_id, source, content_hash, content, embedding) VALUES (?, ?, ?, ?, ?)",
+                (conversation_id, source, content_hash, chunk, json.dumps(emb)),
             )
     return len(chunks)
 

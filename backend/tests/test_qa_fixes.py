@@ -123,3 +123,23 @@ def test_d2_upload_validation_size_binary_corrupt_and_scanned_pdf(iso):
         assert r_scan.status_code == 200
         assert r_scan.json()["chunks_indexed"] == 0
         assert "warning" in r_scan.json() and r_scan.json()["warning"]
+
+
+def test_d3_duplicate_upload_skipped_by_content_hash(iso):
+    from unittest.mock import AsyncMock, patch
+
+    with TestClient(app) as client:
+        c1 = client.post("/api/conversations").json()["id"]
+        c2 = client.post("/api/conversations").json()["id"]
+        payload = b"Unique quarterly report text for dedup test."
+        with patch("app.rag.embed_text", new=AsyncMock(return_value=[0.1, 0.2, 0.3])):
+            r1 = client.post("/api/upload", data={"conversation_id": c1}, files={"file": ("r1.txt", payload, "text/plain")})
+            # Same content, even under a different filename, in same chat -> skipped!
+            r2 = client.post("/api/upload", data={"conversation_id": c1}, files={"file": ("r1_copy.txt", payload, "text/plain")})
+            # Same content in a DIFFERENT chat -> allowed!
+            r3 = client.post("/api/upload", data={"conversation_id": c2}, files={"file": ("r1.txt", payload, "text/plain")})
+        assert r1.json()["chunks_indexed"] == 1
+        assert r2.json()["chunks_indexed"] == 0
+        assert r2.json().get("duplicate") is True
+        assert r3.json()["chunks_indexed"] == 1
+        assert sum(d["chunks"] for d in client.get(f"/api/conversations/{c1}/docs").json()) == 1

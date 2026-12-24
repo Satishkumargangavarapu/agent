@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from .llm_client import embed_text
-from .memory import search_doc_chunks, store_doc_chunks
+from .memory import has_doc_hash, search_doc_chunks, store_doc_chunks
 
 ALLOWED_EXTENSIONS = {".txt", ".md", ".pdf", ".docx", ".csv"}
 
@@ -78,12 +79,21 @@ def extract_text_from_bytes(filename: str, raw: bytes) -> str:
 
 
 async def ingest_document(filename: str, raw: bytes, conversation_id: str = "") -> int:
+    content_hash = hashlib.sha256(raw).hexdigest()
+    if has_doc_hash(conversation_id, content_hash):
+        return -1  # sentinel meaning duplicate within this chat
     text = extract_text_from_bytes(filename, raw)
     chunks = chunk_text(text)
     if not chunks:
         return 0
     embeddings = [await embed_text(c) for c in chunks]
-    return store_doc_chunks(filename, chunks, embeddings, conversation_id=conversation_id)
+    return store_doc_chunks(
+        filename,
+        chunks,
+        embeddings,
+        conversation_id=conversation_id,
+        content_hash=content_hash,
+    )
 
 
 async def search_docs(query: str, top_k: int = 4, conversation_id: str = "") -> str:
