@@ -170,27 +170,37 @@ def test_a3_foreign_keys_and_404_for_unknown_chats(iso):
 def test_a4_reject_empty_whitespace_and_oversized_messages(iso):
     from unittest.mock import patch
     from app import agent as agent_mod
-    from app.config import MAX_MESSAGE_CHARS
+    from app.config import MAX_MESSAGE_CHARS, MAX_MESSAGE_TOKENS
 
     with TestClient(app) as client:
         cid = client.post("/api/conversations").json()["id"]
         assert client.post("/api/chat", json={"conversation_id": cid, "message": ""}).status_code == 422
         assert client.post("/api/chat", json={"conversation_id": cid, "message": "   \n\t  "}).status_code == 422
-        # Boundary: MAX_MESSAGE_CHARS + 1 rejected (422); exact MAX_MESSAGE_CHARS accepted (200)
+        # English char boundary: MAX_MESSAGE_CHARS + 1 rejected (422); exact MAX_MESSAGE_CHARS accepted (200)
         assert (
             client.post("/api/chat", json={"conversation_id": cid, "message": "x" * (MAX_MESSAGE_CHARS + 1)}).status_code
             == 422
         )
+        # Telugu token boundary: >MAX_MESSAGE_TOKENS rejected even when char count is below MAX_MESSAGE_CHARS
+        telugu_over = "న" * (MAX_MESSAGE_TOKENS // 1 + 10)  # ~860 chars -> ~1462 tokens > 850
+        assert len(telugu_over) < MAX_MESSAGE_CHARS
+        assert client.post("/api/chat", json={"conversation_id": cid, "message": telugu_over}).status_code == 422
+        telugu_ok = "న" * 490  # 490 * 1.70 = 833 tokens <= 850
 
         async def ok_stream(*args, **kwargs):
             yield "ok"
 
         with patch.object(agent_mod, "chat_stream", side_effect=ok_stream):
-            r_exact = client.post(
+            r_exact_en = client.post(
                 "/api/chat",
                 json={"conversation_id": cid, "message": "a" * MAX_MESSAGE_CHARS, "use_tools": False},
             )
-            assert r_exact.status_code == 200
+            r_exact_te = client.post(
+                "/api/chat",
+                json={"conversation_id": cid, "message": telugu_ok, "use_tools": False},
+            )
+            assert r_exact_en.status_code == 200
+            assert r_exact_te.status_code == 200
 
 
 def test_w9_tool_loop_caps_at_3_and_produces_final_answer(iso):
@@ -270,10 +280,10 @@ def test_w1_fx_rates_api_deterministic_and_unavailable(iso):
     with TestClient(app) as client:
         cid = client.post("/api/conversations").json()["id"]
         fake_fx = (
-            "### Direct Answer\n**1 USD = 92.9134 INR**\n\n- **Last updated:** Thu, 24 Dec 2026 00:02:31 +0000",
+            "### Direct Answer\n**1 USD = 92.9134 INR** *(last updated: Thu, 24 Dec 2026 00:02:31 +0000)*",
             [{"title": "USD/INR rate (open.er-api.com)", "url": "https://open.er-api.com/v6/latest/USD", "domain": "open.er-api.com"}],
         )
-        # 1. Success: exact API rate + timestamp + source; LLM chat_stream NEVER called
+        # 1. Success: exact API rate + last updated + source; LLM chat_stream NEVER called
         with (
             patch.object(agent_mod, "fetch_exchange_rate", new=AsyncMock(return_value=fake_fx)),
             patch.object(agent_mod, "chat_stream", new=AsyncMock()) as mock_llm,
@@ -285,7 +295,7 @@ def test_w1_fx_rates_api_deterministic_and_unavailable(iso):
             events = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: ")]
             assert mock_llm.call_count == 0
             text = "".join(e["content"] for e in events if e["type"] == "token")
-            assert "92.9134" in text and "24 Dec 2026" in text
+            assert "92.9134" in text and "last updated:" in text.lower() and "24 Dec 2026" in text
             assert any(e["type"] == "sources" and e["sources"][0]["domain"] == "open.er-api.com" for e in events)
 
         # 2. Failure: unavailable message; LLM NEVER called to invent a number

@@ -1,159 +1,234 @@
-# AI Agent & LLM Training Project (Hardware-Tailored Blueprint)
+# Local AI Agent & LLM Training Platform
 
-A complete, end-to-end project design for building a **ChatGPT / Gemini-style AI Agent** and **training your own LLM**, specifically engineered for your current machine.
+A lightweight ChatGPT / Gemini-style local AI assistant and LLM training repository, tuned for **Windows 64-bit • CPU-only laptops (e.g., Intel Core i5-8250U, 8 GB RAM, no CUDA GPU)** and hardened on branch `fix/qa-hardening`.
 
----
-
-## 1. Your Hardware Profile & Realistic Strategy
-
-| Component | Your Spec | Impact on LLM & Agent Work |
-| :--- | :--- | :--- |
-| **CPU** | Intel Core i5-8250U (4C/8T, 1.6–1.8 GHz) | Good for running the web UI, FastAPI backend, RAG, and tiny CPU models. |
-| **RAM** | 8.00 GB (7.84 GB usable) | **Primary bottleneck.** Windows 10/11 uses ~2.5–3.5 GB idle, leaving ~4.5 GB free. |
-| **GPU** | Intel UHD Graphics 620 (128 MB) | No CUDA / discrete VRAM. All local ML runs on CPU. |
-| **Storage** | ~209 GB free (of 477 GB) | Plenty of space for code, small datasets, and 1B–3B quantized models. |
-
-### The Recommended Hybrid Strategy
-Because 8 GB RAM + CPU cannot train or run large (7B+) models locally without freezing, this project splits the work smartly:
-
-1. **Local Machine (Your Laptop):**
-   * Runs the full **Agent Platform** (Web UI, Streaming API, Memory, RAG, Web Search, Tools).
-   * Trains a **Tiny LLM from scratch (~5M–15M parameters)** on CPU in PyTorch so you learn every detail of tokenizers, transformers, and training loops.
-   * Runs **1B–1.5B quantized models** locally via `Ollama` / `llama.cpp` (uses ~1.5–2 GB RAM).
-2. **Free Cloud GPUs (Google Colab / Kaggle):**
-   * Fine-tunes a **real 3B–7B open-weight LLM** (e.g., `Qwen2.5-3B` or `Llama-3.2-3B`) using **QLoRA + Unsloth** on a free T4 (16 GB VRAM) GPU.
-   * Exports the trained model to **GGUF (`Q4_K_M`)** so you can download and run the 1.5B–3B version on your laptop—or host it via API.
+> **Repository:** `https://github.com/Satishkumargangavarapu/agent.git`  
+> **Original Hardware Blueprint:** [BLUEPRINT.md](BLUEPRINT.md)  
+> **QA & Hardening Reports:** [TEST_REPORT.md](TEST_REPORT.md) • [FIX_REPORT.md](FIX_REPORT.md)
 
 ---
 
-## 2. Project Architecture
+## 1. Key Features
 
-```text
-+-------------------------------------------------------------------+
-|                     Frontend (Next.js / Vite)                     |
-|   Streaming Chat UI • Markdown & Code Blocks • File Upload (PDF)  |
-+---------------------------------+---------------------------------+
-                                  | HTTP / SSE (Server-Sent Events)
-                                  v
-+-------------------------------------------------------------------+
-|                   Backend Agent (FastAPI - Python)                |
-|  • Conversation Manager (SQLite)                                  |
-|  • ReAct / Tool-Calling Agent Loop                                |
-|  • Tools:                                                         |
-|      1. Web Search (DuckDuckGo - no API key needed)               |
-|      2. Local RAG (ChromaDB / FAISS + sentence-transformers)      |
-|      3. Python Code Runner (Subprocess with timeout)              |
-+---------------------------------+---------------------------------+
-                                  | OpenAI-compatible API
-          +-----------------------+-----------------------+
-          v                                               v
-[ Local Inference (Ollama) ]               [ Cloud Inference (Optional) ]
-  qwen2.5:1.5b / llama3.2:1b                 Groq / Gemini / OpenRouter
-  (~1.5 - 2.0 GB RAM)                        (0 MB local RAM, instant)
+### Chat & Frontend (`frontend/`)
+* **Streaming Markdown UI:** Real-time Server-Sent Events (SSE) token streaming with syntax-highlighted code blocks (`highlight.js` + **Copy** button), **LaTeX math** (`KaTeX`), GFM tables, and a **Stop** button.
+* **Edit & Regenerate:** Edit any sent user message (replays from that turn) or regenerate the latest assistant response via `POST /api/conversations/{id}/truncate`.
+* **Better Sidebar:** Inline **Rename** (`PATCH`), live **Search** across chat titles and message text (`?q=`), **Date Groups** (`Today`, `Yesterday`, `Previous 7 Days`, `Older`), and attached per-chat document chips.
+* **Stream Safety:** Switching, creating, or deleting conversations mid-stream aborts the in-flight request (`activeIdRef` guard) so tokens never leak across chats.
+* **Local / Cloud Toggle:** Switch between local Ollama and an optional OpenAI-compatible Cloud API when `CLOUD_API_BASE`, `CLOUD_API_KEY`, and `CLOUD_MODEL` are configured.
+
+### Smarter & Safer Backend (`backend/`)
+* **Script-Aware Rolling Memory:** Uses UTF-8/Indic-aware token estimation (`~0.28` tok/ASCII char, `~1.70` tok/non-ASCII char like Telugu) with `MAX_MESSAGE_TOKENS=850`, `MAX_MESSAGE_CHARS=3000`, `MAX_INPUT_TOKEN_BUDGET=1250`, `OLLAMA_MAX_TOKENS=1280`, and `OLLAMA_NUM_CTX=3072` so neither English nor Telugu prompts silently truncate. Older turns fold into `conversations.summary` in SQLite. Ollama `prompt_eval_count` and `eval_count` are logged in `app.llm_client`.
+* **Deterministic Live FX Rates (`fx_rates.py`):** Currency conversion/rate questions query `open.er-api.com` (fallback `api.frankfurter.dev`) directly in Python—displaying the exact rate, `last updated` timestamp, and clickable source URL, or `"currently unavailable"` on API failure—without letting the LLM invent numbers.
+* **Smart Web Search (`web_search.py`):** Brave-first via `ddgs` (`auto`/`bing` fallback, 5-minute TTL cache, real clickable `http(s)` citations saved in `messages.sources`). Code-writing prompts (`"write code to fetch the latest news"`) skip search unless explicitly requested; technical terms (`"learning rate"`, `"electric current"`, `"current directory"`) do not falsely trigger search. Tool loops cap at `3` steps.
+* **Per-Chat Document RAG (`rag.py`, `memory.py`):** Scoped per `conversation_id`, supporting **PDF, DOCX, CSV, TXT, and MD** with **drag-and-drop upload**, **10 MB streaming cap (`413`)**, binary/corrupt-PDF rejection (`400`), scanned-PDF warning, and **SHA-256 per-chat deduplication**.
+* **Security Hardening:**
+  * Python code execution (`run_python`) is **disabled by default** (`ENABLE_CODE_EXEC=0`, `/api/tools/run_python` returns `403`). It runs only when `ENABLE_CODE_EXEC=1` AND Docker is installed (`--network=none --read-only --memory=128m --cpus=0.5 --pids-limit=32 --user=65534:65534`, zero host mounts) plus explicit user approval.
+  * External web/document text is wrapped in `<untrusted_data source="...">...</untrusted_data>` (closing tag escaped); follow-up tool calls after reading untrusted data require explicit user approval.
+* **Self-Learning Log (`self_learn.py`):** Records deduplicated web-grounded Q&A pairs to `backend/data/self_train.jsonl` without loading extra embedding models during chat (`AUTO_EMBED_LEARNED=0`).
+
+### LLM Training Pipeline (`training/`)
+* **Local CPU `TinyGPT` (`training/01_tiny_llm_scratch/`):** `5.87M`-parameter decoder-only Transformer (RoPE, RMSNorm, SwiGLU, SDPA), byte-level BPE tokenizer (`tokenizers<1.0.0`), multi-dataset mixing (`tinystories`, `Salesforce/wikitext`, `tatsu-lab/alpaca`), 0%-padding contiguous packing with whitespace skipping, 90/10 train/val split, and cosine warmup.
+* **Cloud GPU Fine-Tuning (`training/02_cloud_finetune/`):** Unsloth + QLoRA SFT (`sft_unsloth.ipynb`) and DPO (`dpo_align.ipynb`) notebooks for Google Colab / Kaggle T4 GPUs, plus `export_gguf.py` for local Ollama registration.
+
+---
+
+## 2. First-Time Setup Steps
+
+Run all commands from the repository root (`./`).
+
+### Prerequisites
+* **Python 3.11+** (`py --version`)
+* **Node.js 20+** (`node --version`, `npm --version`)
+* **Ollama** (`https://ollama.com`)
+* **Google Chrome** *(for running Playwright E2E tests without downloading extra Chromium binaries)*
+
+### Step 1: Clone & Create Python Virtual Environment
+```powershell
+git clone https://github.com/Satishkumargangavarapu/agent.git
+cd agent
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
 ```
 
----
-
-## 3. Repository Structure
-
-```text
-d:\llm\
-├── README.md                     # This project blueprint
-├── training/
-│   ├── 01_tiny_llm_scratch/      # Train a ~10M param GPT from scratch on your CPU
-│   │   ├── tokenizer.py          # BPE tokenizer training (tiktoken / tokenizers)
-│   │   ├── model.py              # Decoder-only Transformer (RoPE, RMSNorm, SwiGLU)
-│   │   ├── train.py              # Pretraining loop on TinyStories / custom text
-│   │   └── generate.py           # Text generation script
-│   └── 02_cloud_finetune/        # Notebooks & scripts for Google Colab / Kaggle (T4 GPU)
-│       ├── sft_unsloth.ipynb     # Supervised Fine-Tuning (ChatML + Tool Use)
-│       ├── dpo_align.ipynb       # Alignment (Direct Preference Optimization)
-│       └── export_gguf.py        # Quantize & export to Q4_K_M GGUF for local Ollama
-├── backend/                      # Lightweight FastAPI Agent Server
-│   ├── app/
-│   │   ├── main.py               # FastAPI app + SSE streaming endpoint
-│   │   ├── agent.py              # ReAct loop (Think -> Tool -> Observe -> Answer)
-│   │   ├── llm_client.py         # Unified client (switches between Ollama & Cloud APIs)
-│   │   ├── memory.py             # SQLite chat history + sliding window context
-│   │   ├── rag.py                # PDF/TXT chunking + FAISS/ChromaDB vector search
-│   │   └── tools/
-│   │       ├── web_search.py     # DuckDuckGo search tool
-│   │       └── code_exec.py      # Sandboxed Python execution tool
-│   └── requirements.txt
-└── frontend/                     # Lightweight ChatGPT-like Web UI
-    ├── src/                      # React / Vite + Tailwind CSS (lighter than Next.js on 8GB RAM)
-    └── package.json
+### Step 2: Install Python Dependencies (CPU PyTorch + Backend + Training + Pytest)
+```powershell
+.\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt -r training/01_tiny_llm_scratch/requirements.txt pytest
 ```
 
----
+### Step 3: Install Frontend Dependencies
+```powershell
+cd frontend
+npm install
+cd ..
+```
 
-## 4. RAM Budget on Your 8 GB Laptop
-
-To keep Windows responsive while developing and running the agent:
-
-| Process | Estimated RAM | Notes |
-| :--- | :--- | :--- |
-| Windows 10/11 OS | ~2.8 – 3.2 GB | Close heavy browser tabs while running local models |
-| Ollama (`qwen2.5:1.5b` Q4) | ~1.5 – 1.8 GB | Fits comfortably; ~8–15 tokens/sec on i5-8250U |
-| FastAPI Backend + RAG | ~0.3 – 0.5 GB | Use `all-MiniLM-L6-v2` (~90 MB) for embeddings |
-| Vite/React Frontend + Browser | ~0.8 – 1.2 GB | Use Vite instead of heavy Docker/Next.js stacks |
-| **Total** | **~5.5 – 6.7 GB** | Leaves ~1–2 GB headroom (no heavy Docker Desktop!) |
-
-> **Tip:** Avoid running Docker Desktop + PostgreSQL + Qdrant + Next.js simultaneously on 8 GB RAM. Use **SQLite** (built into Python) + **ChromaDB/FAISS** (in-process) + **Vite** for a fast, zero-bloat setup.
+### Step 4: Pull Local Ollama Models
+```powershell
+ollama pull qwen2.5:3b
+ollama pull nomic-embed-text
+```
+*(Optional faster CPU model: `ollama pull qwen2.5:1.5b`)*
 
 ---
 
-## 5. LLM Training Roadmap
+## 3. Running the App
 
-### Phase 1: Train a Tiny LLM from Scratch (Local CPU)
-* **Goal:** Understand how LLMs work internally (tokenization, embeddings, attention, loss, sampling).
-* **Model Size:** ~5M–15M parameters (4–6 layers, 256–384 hidden dim, 4–6 heads).
-* **Dataset:** `roneneldan/TinyStories` or `WikiText-2` (~20–100 MB text).
-* **Training Time on i5-8250U:** ~30–90 minutes for a working demo model.
-* **Tech Stack:** `torch` (CPU), `tokenizers`, `datasets`.
+### Terminal 1 — FastAPI Backend (`:8000`)
+```powershell
+cd backend
+..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
+```
 
-### Phase 2: Fine-Tune a Real Assistant Model (Free Cloud GPU)
-* **Goal:** Create a genuinely smart, helpful conversational & tool-using model.
-* **Platform:** Google Colab (Free T4 16 GB GPU) or Kaggle (30 hrs/week free GPU).
-* **Base Model:** `Qwen/Qwen2.5-1.5B-Instruct` or `Qwen/Qwen2.5-3B-Instruct` (or `meta-llama/Llama-3.2-1B-Instruct`).
-* **Steps:**
-  1. **SFT (Supervised Fine-Tuning):** Train with **Unsloth + QLoRA (4-bit)** on instruction + tool-calling datasets (e.g., OpenHermes / Glaive Function Calling) using ChatML format.
-  2. **DPO (Alignment):** Train on preference pairs (`chosen` vs `rejected`) using Hugging Face `trl` (`DPOTrainer`) to improve reasoning and reduce hallucinations.
-  3. **Export:** Convert LoRA adapters -> merged FP16 -> `Q4_K_M.gguf` and load into **Ollama** on your laptop via a custom `Modelfile`.
+### Terminal 2 — React + Vite Frontend (`:5173`)
+```powershell
+cd frontend
+npm run dev
+```
+Open `http://localhost:5173` in your browser.
 
 ---
 
-## 6. Agent Features to Build
+## 4. Running Tests & Training
 
-1. **Streaming Chat UI:** Token-by-token streaming over Server-Sent Events (SSE), Markdown rendering, syntax-highlighted code blocks with copy button, and conversation sidebar.
-2. **Tool Calling (ReAct Loop):**
-   * `web_search(query)`: Searches live web via `duckduckgo-search` when the user asks about current events.
-   * `run_python(code)`: Runs math/data snippets safely with a strict timeout.
-   * `search_docs(query)`: Searches uploaded PDFs/notes using local embeddings.
-3. **Persistent Memory:**
-   * Stores all conversations and messages in **SQLite**.
-   * Summarizes older turns automatically so the small context window (2K–4K tokens) stays fast.
-4. **Model Switcher:**
-   * Toggle in the UI between your **Local Ollama Model** (offline, private) and a **Cloud API** (when you need heavy reasoning).
+### Automated Test Suite (`46` Total Tests: `44` `pytest` + `2` Playwright E2E)
+```powershell
+# 44 Python tests (12 backend core + 16 edge-case/security + 11 QA fix regressions + 5 TinyGPT training)
+.\.venv\Scripts\python.exe -m pytest backend/tests training/01_tiny_llm_scratch/tests -v
 
----
+# Production build + 2 Playwright browser E2E tests (uses installed Chrome)
+cd frontend
+npm run build
+npm run test:e2e
+cd ..
+```
 
-## 7. Software Prerequisites (To Install Later)
+### Local TinyGPT Training (CPU)
+```powershell
+# Optional: keep Hugging Face dataset cache inside the repo folder instead of C:\Users\<you>\.cache
+$env:HF_HOME = ".\.hf_cache"
+cd training\01_tiny_llm_scratch
+..\..\.venv\Scripts\python.exe train.py --datasets tinystories,wikitext,alpaca --samples-per-dataset 500 --steps 300
+..\..\.venv\Scripts\python.exe generate.py --prompt "Once upon a time" --max-tokens 60
+cd ..\..
+```
 
-1. **Python 3.11+** (64-bit)
-2. **Node.js 20 LTS** (for the React/Vite frontend)
-3. **Ollama for Windows** (`https://ollama.com`) — pull a lightweight starter model:
+### Cloud GPU Fine-Tuning (`T3` — Exact Google Colab Steps)
+1. Open `https://colab.research.google.com` and upload `training/02_cloud_finetune/sft_unsloth.ipynb`.
+2. Go to **Runtime -> Change runtime type -> T4 GPU** and click **Save**.
+3. Run all cells to fine-tune `Qwen2.5-1.5B-Instruct` on FineTome + Glaive Tools + Magicoder (`packing=True`) and export `gguf_export/*-q4_k_m.gguf`.
+4. *(Optional)* Upload and run `training/02_cloud_finetune/dpo_align.ipynb` in the same session to align `lora_sft_model/` and export `gguf_dpo_export/*-q4_k_m.gguf`.
+5. Download the `.gguf` file into a local folder (e.g. `models/my-assistant.gguf`) and import into Ollama:
    ```powershell
-   ollama pull qwen2.5:1.5b
+   cd training\02_cloud_finetune
+   ..\..\.venv\Scripts\python.exe export_gguf.py --gguf ..\..\models\my-assistant.gguf --name my-assistant --register
+   cd ..\..
    ```
-4. **Git** (for version control)
+
+### VS Code Notebook Tip
+If VS Code shows `Cannot find module datasets` in `.ipynb` cells, click **Select Kernel** -> **Python Environments** -> choose `.venv\Scripts\python.exe` (preconfigured in [.vscode/settings.json](.vscode/settings.json)).
 
 ---
 
-## 8. Build Milestones
+## 5. Complete Repository File List (`41` Tracked Files)
 
-- [ ] **Milestone 1:** Scaffold `training/01_tiny_llm_scratch` and train a tiny GPT on CPU.
-- [ ] **Milestone 2:** Scaffold `backend/` (FastAPI + Ollama + SQLite streaming chat).
-- [ ] **Milestone 3:** Add Agent Tools (DuckDuckGo Web Search + PDF RAG + Python runner).
-- [ ] **Milestone 4:** Build `frontend/` (Vite + React + Tailwind ChatGPT-style UI).
-- [ ] **Milestone 5:** Run `training/02_cloud_finetune` on Colab T4, export GGUF, and plug your custom-trained model into the agent.
+```text
+./
+├── .gitignore                                           # Excludes .venv, node_modules, dist, test-results, .hf_cache, *.db, *.jsonl, *.pt, *.gguf
+├── .vscode/
+│   └── settings.json                                    # Points VS Code/Pylance to .venv\Scripts\python.exe
+├── BLUEPRINT.md                                         # Original hardware-tailored architecture blueprint
+├── FIX_REPORT.md                                        # Hardening fixes, gap-test results, and diff notes
+├── README.md                                            # This project guide
+├── TEST_REPORT.md                                       # Initial QA audit report
+│
+├── backend/
+│   ├── requirements.txt                                 # FastAPI, uvicorn, httpx, pydantic, ddgs, pypdf, python-docx, numpy, python-multipart
+│   ├── app/
+│   │   ├── __init__.py                                  # Package marker
+│   │   ├── agent.py                                     # ReAct loop, script-aware rolling memory, classifier, <untrusted_data>, 3-step cap
+│   │   ├── config.py                                    # Env vars, token budgets (MAX_MESSAGE_TOKENS=850, MAX_MESSAGE_CHARS=3000), sandbox toggle
+│   │   ├── llm_client.py                                # Per-event-loop httpx pool, close_client(), Ollama token logging, LRU embed cache
+│   │   ├── main.py                                      # FastAPI server, lifespan warmup/shutdown, validation, 10MB upload cap, REST & SSE endpoints
+│   │   ├── memory.py                                    # SQLite (PRAGMA foreign_keys=ON), summaries, sources, per-chat chunks, SHA-256 hash
+│   │   ├── rag.py                                       # PDF/DOCX/CSV/TXT/MD extraction, binary/corrupt PDF checks, SHA-256 dedup, cosine search
+│   │   ├── self_learn.py                                # Deduplicated backend/data/self_train.jsonl writer
+│   │   └── tools/
+│   │       ├── __init__.py                              # Package marker
+│   │       ├── code_exec.py                             # Disabled by default; Docker-only isolated runner when ENABLE_CODE_EXEC=1
+│   │       ├── fx_rates.py                              # Deterministic live FX lookup (open.er-api.com / frankfurter.dev) with last updated & source
+│   │       └── web_search.py                            # Brave-first ddgs, chained filler cleanup, real clickable URLs, 5-min TTL cache
+│   └── tests/
+│       ├── test_backend.py                              # 12 core backend tests
+│       ├── test_edge_cases.py                           # 16 security, Unicode, SQLi, cache, boundary, and mode tests
+│       └── test_qa_fixes.py                             # 11 regression tests for QA hardening fixes
+│
+├── frontend/
+│   ├── index.html                                       # HTML entry mounting src/main.jsx
+│   ├── package.json                                     # React 18, react-markdown, remark-gfm/math, rehype-katex/highlight, Playwright, Vite 5
+│   ├── package-lock.json                                # Locked npm dependencies
+│   ├── playwright.config.js                             # Playwright config using installed Chrome (channel: 'chrome')
+│   ├── vite.config.js                                   # Vite dev server (:5173) proxying /api -> 127.0.0.1:8000
+│   ├── src/
+│   │   ├── App.jsx                                      # Chat UI, activeIdRef stream guard, edit/retry, rename/search/date groups, dropzone, citations
+│   │   ├── index.css                                    # Dark theme, Markdown/table/code/KaTeX styling, drag-and-drop overlay
+│   │   └── main.jsx                                     # React root mount
+│   └── tests/
+│       └── chat.spec.js                                 # 2 Playwright E2E tests (C3 Copy + syntax highlighting, C4 mid-stream chat switch)
+│
+└── training/
+    ├── 01_tiny_llm_scratch/
+    │   ├── generate.py                                  # CLI text generator from TinyGPT checkpoint
+    │   ├── model.py                                     # TinyGPT (5.87M params: RoPE, RMSNorm, SwiGLU, SDPA)
+    │   ├── requirements.txt                             # torch, tokenizers<1.0.0, datasets, tqdm
+    │   ├── tokenizer.py                                 # Byte-level BPE tokenizer trainer/loader
+    │   ├── train.py                                     # Multi-dataset mixing, 0%-padding token packing, whitespace skip, val split
+    │   └── tests/
+    │       └── test_training.py                         # 5 TinyGPT, RoPE, causal-mask, tokenizer, and packing tests
+    └── 02_cloud_finetune/
+        ├── dpo_align.ipynb                              # Colab/Kaggle T4 DPO alignment notebook
+        ├── export_gguf.py                               # Ollama Modelfile generator & importer
+        ├── sft_unsloth.ipynb                            # Colab/Kaggle T4 QLoRA SFT notebook
+        └── unsloth_compiled_cache/
+            └── moe_utils.py                             # Unsloth compiled cache file
+```
+
+---
+
+## 6. API Endpoints & Environment Variables
+
+### REST & SSE Endpoints
+| Method | Endpoint | Notes |
+| :--- | :--- | :--- |
+| `GET` | `/api/health` | `{"status": "ok"}` |
+| `GET` | `/api/models` | Local Ollama models, `default`, `cloud_enabled`, `cloud_model`, `code_exec_enabled` |
+| `GET` | `/api/self-learn/status` | `learned_examples`, `dataset_path`, `auto_embed` |
+| `GET` | `/api/conversations?q=` | Search titles and message contents, newest first |
+| `POST` | `/api/conversations` | Create new conversation |
+| `PATCH` | `/api/conversations/{id}` | Rename conversation (max 80 chars; blank -> `"New Chat"`) |
+| `GET` | `/api/conversations/{id}/messages` | Messages with `id` and `sources` |
+| `POST` | `/api/conversations/{id}/truncate` | Delete from `from_message_id` onward (Edit & Regenerate) |
+| `GET` | `/api/conversations/{id}/docs` | Documents attached to this chat |
+| `DELETE` | `/api/conversations/{id}` | Delete conversation, messages, and its `doc_chunks` |
+| `POST` | `/api/upload` | Multipart (`file`, `conversation_id`). `404` unknown chat, `413` >10 MB, `400` empty/binary/corrupt/bad ext; flags `duplicate` / scanned-PDF `warning` |
+| `POST` | `/api/tools/run_python` | Returns `403` unless `ENABLE_CODE_EXEC=1` and Docker is installed |
+| `POST` | `/api/chat` | Validates `1..3000` chars & `<=850` est. tokens (`422`), `404` unknown chat, deterministic FX lookup, SSE stream |
+
+### Environment Variables
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama server URL |
+| `DEFAULT_MODEL` | `qwen2.5:3b` | Default local model |
+| `EMBED_MODEL` | `nomic-embed-text` | Embedding model for uploaded documents |
+| `OLLAMA_NUM_CTX` | `3072` | Total context window tokens |
+| `OLLAMA_NUM_THREAD` | `4` | Physical CPU cores |
+| `OLLAMA_MAX_TOKENS` | `1280` | Max completion tokens |
+| `OLLAMA_KEEP_ALIVE` | `30m` | Keep model loaded in RAM |
+| `MAX_INPUT_TOKEN_BUDGET` | `1250` | History + prompt token budget (leaving headroom for docs + 1280-token reply) |
+| `MAX_MESSAGE_TOKENS` | `850` | Max estimated tokens per user message (protects against high-token scripts like Telugu) |
+| `MAX_MESSAGE_CHARS` | `3000` | Max characters per user message |
+| `AUTO_EMBED_LEARNED` | `0` | Set `1` only with 16 GB+ RAM |
+| `ENABLE_CODE_EXEC` | `0` | Set `1` only when Docker is installed for container isolation |
+| `CODE_EXEC_IMAGE` | `python:3.12-alpine` | Docker sandbox image |
+| `CLOUD_API_BASE` / `CLOUD_API_KEY` / `CLOUD_MODEL` | `""` | Enables UI **Cloud** toggle when set |

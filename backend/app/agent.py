@@ -98,8 +98,28 @@ def _schedule_learn(question: str, search_results: str, answer: str) -> None:
 
 
 def estimate_tokens(text: str) -> int:
-    """Fast character-based token estimate (~4 chars/token for English/code)."""
-    return max(1, (len(text) + 3) // 4) if text else 0
+    """UTF-8/script-aware token estimator (~0.28 tok/ASCII char, ~1.70 tok/non-ASCII Indic char)."""
+    if not text:
+        return 0
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    ascii_chars = len(text) - non_ascii
+    est = int(ascii_chars * 0.28 + non_ascii * 1.70 + 0.99)
+    return max(1, est)
+
+
+def truncate_to_tokens(text: str, max_tokens: int) -> str:
+    """Trim text by estimated token budget so non-ASCII/Telugu chunks never blow num_ctx."""
+    if estimate_tokens(text) <= max_tokens:
+        return text
+    out: list[str] = []
+    used = 0.0
+    for ch in text:
+        step = 1.70 if ord(ch) > 127 else 0.28
+        if used + step > max_tokens:
+            break
+        out.append(ch)
+        used += step
+    return "".join(out)
 
 
 def needs_live_web_search(text: str) -> bool:
@@ -177,19 +197,26 @@ def _build_context_window(
     conv_id: str,
     history: list[dict[str, Any]],
     token_budget: int = MAX_INPUT_TOKEN_BUDGET,
+    current_message: str = "",
 ) -> tuple[str, list[dict[str, str]]]:
-    """Keep recent turns within token_budget and fold overflowed older turns into a rolling summary."""
+    """Keep recent turns within token_budget (accounting for current_message) and fold overflow into summary."""
     cleaned = _clean_history(history)
     conv = get_conversation(conv_id)
     summary = (conv or {}).get("summary", "") or ""
 
     kept: list[dict[str, str]] = []
-    used = estimate_tokens(SYSTEM_PROMPT) + estimate_tokens(summary)
+    # Reserve space for SYSTEM_PROMPT, summary, and the incoming user message (+ tool headroom)
+    used = (
+        estimate_tokens(SYSTEM_PROMPT)
+        + estimate_tokens(summary)
+        + estimate_tokens(current_message)
+        + 40
+    )
     split_idx = len(cleaned)
     for idx in range(len(cleaned) - 1, -1, -1):
         msg = cleaned[idx]
         cost = estimate_tokens(msg["content"]) + 4
-        if used + cost > token_budget and kept:
+        if used + cost > token_budget:
             break
         kept.append(msg)
         used += cost
@@ -315,7 +342,12 @@ async def run_agent_stream(
             yield evt
         return
 
-    summary, window_msgs = _build_context_window(conv_id, history, token_budget=MAX_INPUT_TOKEN_BUDGET)
+    summary, window_msgs = _build_context_window(
+        conv_id,
+        history,
+        token_budget=MAX_INPUT_TOKEN_BUDGET,
+        current_message=user_message,
+    )
     sys_prompt = SYSTEM_PROMPT if use_tools else "You are a helpful, accurate AI assistant. Answer in Markdown."
     messages: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
     if summary:
@@ -421,7 +453,8 @@ async def run_agent_stream(
             yield {"type": "sources", "sources": collected_sources}
         yield {"type": "tool_result", "tool": tool_name, "output": result[:500]}
 
-        wrapped = wrap_untrusted(tool_name, result[:1400]) if tool_name in {"web_search", "search_docs"} else result[:1400]
+        safe_result = truncate_to_tokens(result, 360)
+        wrapped = wrap_untrusted(tool_name, safe_result) if tool_name in {"web_search", "search_docs"} else safe_result
         messages.append({"role": "assistant", "content": full_text})
         messages.append({"role": "user", "content": f"[Tool {tool_name}]:\n{wrapped}"})
 

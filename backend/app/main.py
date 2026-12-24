@@ -11,12 +11,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from .agent import run_agent_stream
+from .agent import estimate_tokens, run_agent_stream
 from .config import (
     CLOUD_API_BASE,
     CLOUD_MODEL,
     DEFAULT_MODEL,
     MAX_MESSAGE_CHARS,
+    MAX_MESSAGE_TOKENS,
     OLLAMA_BASE_URL,
     OLLAMA_KEEP_ALIVE,
     OLLAMA_NUM_CTX,
@@ -96,6 +97,9 @@ class ChatRequest(BaseModel):
     def reject_blank_message(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("Message must not be empty or whitespace-only.")
+        toks = estimate_tokens(value)
+        if toks > MAX_MESSAGE_TOKENS:
+            raise ValueError(f"Message too long (~{toks} tokens; maximum is {MAX_MESSAGE_TOKENS} tokens).")
         return value
 
 

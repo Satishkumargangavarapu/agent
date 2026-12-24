@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 import json
+import logging
 from typing import AsyncIterator
 import weakref
 # pyrefly: ignore [missing-import]
 import httpx
+
+logger = logging.getLogger("app.llm_client")
 
 from .config import (
     CLOUD_API_BASE,
@@ -134,6 +137,21 @@ async def chat_stream(
                     if content:
                         yield content
                     if obj.get("done"):
+                        prompt_toks = obj.get("prompt_eval_count")
+                        eval_toks = obj.get("eval_count")
+                        logger.info(
+                            "ollama model=%s prompt_tokens=%s completion_tokens=%s num_ctx=%s",
+                            model,
+                            prompt_toks,
+                            eval_toks,
+                            OLLAMA_NUM_CTX,
+                        )
+                        if isinstance(prompt_toks, int) and prompt_toks > (OLLAMA_NUM_CTX - OLLAMA_MAX_TOKENS):
+                            logger.warning(
+                                "ollama prompt_tokens=%s exceeds headroom (%s); output/context risk",
+                                prompt_toks,
+                                OLLAMA_NUM_CTX - OLLAMA_MAX_TOKENS,
+                            )
                         return
                 return
         except httpx.HTTPError:

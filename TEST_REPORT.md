@@ -74,7 +74,7 @@
 
 ### Bonus Defects Found During QA
 1. **Event-Loop Crash (`llm_client.py`):** The global `_CLIENT: httpx.AsyncClient` binds to the first event loop that uses it; calling async endpoints/helpers across loops raised **`RuntimeError: Event loop is closed`** during `D5`. *Fix:* Initialize/close the client inside FastAPI `lifespan` or key a client pool per running event loop.
-2. **Documentation Drift (`README_UPDATED.md`):** Still describes older config (`num_ctx=2560`, `10` backend tests, PDF/TXT only) and does not yet document DOCX/CSV, rename/search/truncate, LaTeX/highlighting, approval gate, or `test_edge_cases.py`.
+2. **Documentation Drift:** Initially captured against an older version of the project docs (resolved in [README.md](README.md) and [FIX_REPORT.md](FIX_REPORT.md)).
 3. **CPU Peak Note:** Per-process CPU% wasn't sampled directly in `S1` (no `psutil` installed in `.venv`); peak system RAM was measured via Windows `GlobalMemoryStatusEx`.
 
 ---

@@ -93,7 +93,7 @@ async def fetch_exchange_rate(
             amt_str = f"{amount:g}"
             answer = (
                 f"### Direct Answer\n"
-                f"**{amt_str} {base} = {converted:,.4f} {target}**\n\n"
+                f"**{amt_str} {base} = {converted:,.4f} {target}** *(last updated: {updated})*\n\n"
                 f"### Details\n"
                 f"- **Unit rate:** 1 {base} = {float(rate):,.4f} {target}\n"
                 f"- **Last updated:** {updated}\n"

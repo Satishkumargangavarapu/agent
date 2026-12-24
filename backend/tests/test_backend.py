@@ -162,8 +162,9 @@ def test_smart_search_classifier_and_rolling_memory(temp_db):
     assert needs_live_web_search("write a python function for fibonacci") is False
     assert clean_search_query("what is the current dollar in to inr?") == "current dollar to inr"
 
-    # Token estimator & rolling summary
-    assert estimate_tokens("a" * 400) == 100
+    # Script-aware token estimator & rolling summary
+    assert 100 <= estimate_tokens("a" * 400) <= 130
+    assert estimate_tokens("న" * 100) > estimate_tokens("a" * 100)
     cid = memory.create_conversation("Long Chat")["id"]
     long_history = []
     for i in range(6):
