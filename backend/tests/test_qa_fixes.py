@@ -237,3 +237,51 @@ def test_event_loop_client_lifecycle_across_loops():
         assert c.is_closed
 
     asyncio.run(verify_close())
+
+
+def test_w1_fx_rates_api_deterministic_and_unavailable(iso):
+    import json
+    from unittest.mock import AsyncMock, patch
+    from app import agent as agent_mod
+    from app.tools.fx_rates import parse_currency_pair
+
+    assert parse_currency_pair("what is the current dollar in to inr") == ("USD", "INR", 1.0)
+    assert parse_currency_pair("convert 100 dollars in rupees") == ("USD", "INR", 100.0)
+    assert parse_currency_pair("write a python script to fetch USD to INR") is None
+
+    with TestClient(app) as client:
+        cid = client.post("/api/conversations").json()["id"]
+        fake_fx = (
+            "### Direct Answer\n**1 USD = 92.9134 INR**\n\n- **Last updated:** Thu, 24 Dec 2026 00:02:31 +0000",
+            [{"title": "USD/INR rate (open.er-api.com)", "url": "https://open.er-api.com/v6/latest/USD", "domain": "open.er-api.com"}],
+        )
+        # 1. Success: exact API rate + timestamp + source; LLM chat_stream NEVER called
+        with (
+            patch.object(agent_mod, "fetch_exchange_rate", new=AsyncMock(return_value=fake_fx)),
+            patch.object(agent_mod, "chat_stream", new=AsyncMock()) as mock_llm,
+        ):
+            r = client.post(
+                "/api/chat",
+                json={"conversation_id": cid, "message": "what is the current USD to INR rate?"},
+            )
+            events = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: ")]
+            assert mock_llm.call_count == 0
+            text = "".join(e["content"] for e in events if e["type"] == "token")
+            assert "92.9134" in text and "24 Dec 2026" in text
+            assert any(e["type"] == "sources" and e["sources"][0]["domain"] == "open.er-api.com" for e in events)
+
+        # 2. Failure: unavailable message; LLM NEVER called to invent a number
+        unavail = ("Live exchange rate for **USD/INR** is currently unavailable.", [])
+        with (
+            patch.object(agent_mod, "fetch_exchange_rate", new=AsyncMock(return_value=unavail)),
+            patch.object(agent_mod, "chat_stream", new=AsyncMock()) as mock_llm,
+        ):
+            r = client.post(
+                "/api/chat",
+                json={"conversation_id": cid, "message": "what is the current USD to INR rate?"},
+            )
+            events = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: ")]
+            assert mock_llm.call_count == 0
+            text = "".join(e["content"] for e in events if e["type"] == "token")
+            assert "currently unavailable" in text.lower()
+            assert "74." not in text and "75" not in text

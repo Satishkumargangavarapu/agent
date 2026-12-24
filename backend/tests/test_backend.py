@@ -206,7 +206,7 @@ def test_live_web_search_citations_and_persistence(temp_db):
         ):
             resp = client.post(
                 "/api/chat",
-                json={"conversation_id": cid, "message": "what is the current dollar in to inr", "model": "qwen2.5:3b"},
+                json={"conversation_id": cid, "message": "what is the current weather in Hyderabad", "model": "qwen2.5:3b"},
             )
             events = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith("data: ")]
             assert any(e["type"] == "sources" and e["sources"] == fake_sources for e in events)

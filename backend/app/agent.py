@@ -20,6 +20,7 @@ from .memory import (
 from .rag import search_docs
 from .self_learn import record_learned_example
 from .tools.code_exec import is_sandbox_available, run_python
+from .tools.fx_rates import fetch_exchange_rate, parse_currency_pair
 from .tools.web_search import clean_search_query, web_search_structured
 
 SYSTEM_PROMPT = (
@@ -293,6 +294,21 @@ async def run_agent_stream(
     yield {"type": "user_saved", "message_id": user_msg_id}
     if is_first_turn:
         update_conversation_title(conv_id, user_message.strip()[:50] or "New Chat")
+
+    if use_tools:
+        fx_pair = parse_currency_pair(user_message)
+        if fx_pair is not None:
+            base, target, amount = fx_pair
+            yield {"type": "tool_call", "tool": "fx_rates", "input": f"{amount:g} {base} -> {target}"}
+            fx_answer, fx_sources = await fetch_exchange_rate(base, target, amount)
+            yield {"type": "tool_result", "tool": "fx_rates", "output": fx_answer[:300]}
+            if fx_sources:
+                yield {"type": "sources", "sources": fx_sources}
+            yield {"type": "token", "content": fx_answer}
+            msg_id = add_message(conv_id, "assistant", fx_answer, sources=fx_sources)
+            yield {"type": "saved", "message_id": msg_id}
+            yield {"type": "done"}
+            return
 
     if use_tools and (force_web_search or needs_live_web_search(user_message)):
         async for evt in _stream_grounded_web_answer(conv_id, user_message, history, model, provider):
