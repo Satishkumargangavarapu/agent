@@ -98,6 +98,11 @@ export default function App() {
   const bottomRef = useRef(null)
   const fileInputRef = useRef(null)
   const abortRef = useRef(null)
+  const activeIdRef = useRef(null)
+
+  useEffect(() => {
+    activeIdRef.current = activeId
+  }, [activeId])
 
   const groupedConvs = useMemo(() => groupConversationsByDate(conversations), [conversations])
 
@@ -149,8 +154,12 @@ export default function App() {
   }
 
   async function createNewChat() {
+    abortRef.current?.abort()
+    abortRef.current = null
+    setStreaming(false)
     const res = await fetch('/api/conversations', { method: 'POST' })
     const conv = await res.json()
+    activeIdRef.current = conv.id
     setConversations((prev) => [conv, ...prev])
     setActiveId(conv.id)
     setMessages([])
@@ -160,10 +169,18 @@ export default function App() {
   }
 
   async function selectConversation(id) {
+    if (activeIdRef.current !== id && abortRef.current) {
+      abortRef.current.abort()
+      abortRef.current = null
+      setStreaming(false)
+    }
+    activeIdRef.current = id
     setActiveId(id)
     setEditingIdx(null)
     const res = await fetch(`/api/conversations/${id}/messages`)
-    setMessages(await res.json())
+    const data = await res.json()
+    if (activeIdRef.current !== id) return
+    setMessages(data)
     loadChatDocs(id)
   }
 
@@ -187,9 +204,15 @@ export default function App() {
 
   async function removeConversation(e, id) {
     e.stopPropagation()
+    if (activeIdRef.current === id && abortRef.current) {
+      abortRef.current.abort()
+      abortRef.current = null
+      setStreaming(false)
+    }
     await fetch(`/api/conversations/${id}`, { method: 'DELETE' })
     setConversations((prev) => prev.filter((c) => c.id !== id))
     if (activeId === id) {
+      activeIdRef.current = null
       setActiveId(null)
       setMessages([])
       setChatDocs([])
@@ -302,8 +325,10 @@ export default function App() {
 
         for (const part of parts) {
           if (!part.startsWith('data: ')) continue
+          if (activeIdRef.current !== convId) return
           const evt = JSON.parse(part.slice(6))
           setMessages((prev) => {
+            if (activeIdRef.current !== convId || prev.length === 0) return prev
             const next = [...prev]
             const lastIdx = next.length - 1
             const last = { ...next[lastIdx] }
@@ -333,8 +358,9 @@ export default function App() {
       }
       loadConversations(searchQuery)
     } catch (err) {
-      if (err.name !== 'AbortError') {
+      if (err.name !== 'AbortError' && activeIdRef.current === convId) {
         setMessages((prev) => {
+          if (prev.length === 0) return prev
           const next = [...prev]
           const last = { ...next[next.length - 1] }
           last.content += `\n\n**Error:** Could not reach backend.`
@@ -343,7 +369,10 @@ export default function App() {
         })
       }
     } finally {
-      setStreaming(false)
+      if (abortRef.current === controller) {
+        abortRef.current = null
+        setStreaming(false)
+      }
     }
   }
 
