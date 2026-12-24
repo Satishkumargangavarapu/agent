@@ -20,13 +20,15 @@ from app.agent import _extract_tool_call, _trim_history, looks_uncertain, needs_
 from app.main import app  # noqa: E402
 from app.rag import chunk_text, extract_text_from_bytes  # noqa: E402
 from app.tools.code_exec import run_python  # noqa: E402
-from app.tools.web_search import clean_search_query, web_search  # noqa: E402
+from app.tools.web_search import _format_source_label, clean_search_query, web_search  # noqa: E402
 
 
 @pytest.fixture()
 def temp_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_file = tmp_path / "test_agent.db"
+    train_file = tmp_path / "self_train.jsonl"
     monkeypatch.setattr(memory, "DB_PATH", db_file)
+    monkeypatch.setattr(self_learn, "SELF_TRAIN_PATH", train_file)
     memory.init_db()
     return db_file
 
@@ -111,11 +113,29 @@ def test_tool_extraction_and_history_trimming():
     assert _extract_tool_call('{"tool": "bad_tool", "input": "x"}') is None
     assert _extract_tool_call("Just a normal answer.") is None
 
-    history = [{"role": "user", "content": "x" * 3500} for _ in range(4)]
+    history = [{"role": "user", "content": "x" * 3500}, {"role": "assistant", "content": "ok"}] * 3
     trimmed = _trim_history(history)
-    assert len(trimmed) < 4
+    assert len(trimmed) < len(history)
+
+    # Orphan consecutive user messages should collapse cleanly and never end with unanswered user turn
+    orphan_history = [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "reply"},
+        {"role": "user", "content": "dangling"},
+    ]
+    cleaned = _trim_history(orphan_history)
+    assert cleaned == [
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "reply"},
+    ]
+
+    # Bing redirect tracking URLs must be stripped to save prompt tokens
+    assert _format_source_label("/go/v1/AcqCgm3hTTTYaytj2AEr6SDH6yX8Bhz") == ""
+    assert _format_source_label("https://www.xe.com/currencyconverter/") == "xe.com"
 
     assert needs_live_web_search("what is the current dollar in to inr") is True
+    assert needs_live_web_search("write a python function for fibonacci") is False
     assert needs_live_web_search("explain Python list comprehensions") is False
     assert clean_search_query("what is the current dollar in to inr?") == "current dollar to inr"
 
@@ -169,8 +189,19 @@ def test_uncertainty_auto_web_search_and_self_learning(temp_db, tmp_path: Path, 
             train_path=train_file,
         )
     )
+    # Duplicate question must not be written twice
+    asyncio.run(
+        self_learn.record_learned_example(
+            "who won the match?",
+            "[1] Result snippet",
+            "Team A won the match.",
+            train_path=train_file,
+        )
+    )
     assert train_file.exists()
-    saved = json.loads(train_file.read_text(encoding="utf-8").splitlines()[0])
+    lines = train_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    saved = json.loads(lines[0])
     assert saved["messages"][0]["content"] == "Who won the match?"
 
     with TestClient(app) as client:
@@ -204,6 +235,27 @@ def test_uncertainty_auto_web_search_and_self_learning(temp_db, tmp_path: Path, 
             assert any(e["type"] == "tool_call" and e["tool"] == "web_search" for e in events)
             tokens = "".join(e["content"] for e in events if e["type"] == "token")
             assert "Updated answer from web." in tokens
+
+
+def test_code_generation_streams_without_buffering(temp_db):
+    with TestClient(app) as client:
+        conv = client.post("/api/conversations").json()
+        cid = conv["id"]
+
+        async def fake_code_stream(*args, **kwargs):
+            for tok in ["```python\n", "def fib(n):\n", "    return n\n", "```"]:
+                yield tok
+
+        with patch("app.agent.chat_stream", side_effect=fake_code_stream):
+            resp = client.post(
+                "/api/chat",
+                json={"conversation_id": cid, "message": "write a python function for fib", "model": "qwen2.5:3b"},
+            )
+            assert resp.status_code == 200
+            events = [json.loads(l[6:]) for l in resp.text.splitlines() if l.startswith("data: ")]
+            token_events = [e for e in events if e["type"] == "token"]
+            assert len(token_events) > 1
+            assert "".join(e["content"] for e in token_events).startswith("```python")
 
 
 def test_upload_and_chat_streaming(temp_db):

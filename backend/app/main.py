@@ -12,7 +12,16 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from .agent import run_agent_stream
-from .config import CLOUD_API_BASE, CLOUD_MODEL, DEFAULT_MODEL, OLLAMA_BASE_URL, OLLAMA_KEEP_ALIVE
+from .config import (
+    CLOUD_API_BASE,
+    CLOUD_MODEL,
+    DEFAULT_MODEL,
+    OLLAMA_BASE_URL,
+    OLLAMA_KEEP_ALIVE,
+    OLLAMA_MAX_TOKENS,
+    OLLAMA_NUM_CTX,
+    OLLAMA_NUM_THREAD,
+)
 from .llm_client import _get_client, list_local_models
 from .memory import (
     create_conversation,
@@ -27,6 +36,7 @@ from .self_learn import get_self_learn_status
 
 async def _warmup_ollama() -> None:
     try:
+        # Match chat_stream options exactly so Ollama doesn't reload the model on the first user turn
         await _get_client().post(
             f"{OLLAMA_BASE_URL.rstrip('/')}/api/chat",
             json={
@@ -34,9 +44,13 @@ async def _warmup_ollama() -> None:
                 "messages": [{"role": "user", "content": "hi"}],
                 "stream": False,
                 "keep_alive": OLLAMA_KEEP_ALIVE,
-                "options": {"num_predict": 1},
+                "options": {
+                    "num_ctx": OLLAMA_NUM_CTX,
+                    "num_thread": OLLAMA_NUM_THREAD,
+                    "num_predict": 1,
+                },
             },
-            timeout=15.0,
+            timeout=25.0,
         )
     except Exception:
         pass
@@ -45,8 +59,11 @@ async def _warmup_ollama() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
-    asyncio.create_task(_warmup_ollama())
-    yield
+    warm_task = asyncio.create_task(_warmup_ollama())
+    try:
+        yield
+    finally:
+        warm_task.cancel()
 
 
 init_db()
@@ -66,6 +83,7 @@ class ChatRequest(BaseModel):
     model: str = DEFAULT_MODEL
     provider: str = "ollama"
     use_tools: bool = True
+    force_web_search: bool = False
 
 
 @app.get("/api/health")
@@ -129,6 +147,7 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                 model=req.model,
                 provider=req.provider,
                 use_tools=req.use_tools,
+                force_web_search=req.force_web_search,
             ):
                 yield f"data: {json.dumps(event)}\n\n"
         except Exception as exc:

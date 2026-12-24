@@ -1,18 +1,20 @@
-"""Low-latency live web search tool powered by ddgs with 5-minute TTL cache."""
+"""Low-latency live web search tool: Brave-first (fast, clean URLs) with fallback and TTL cache."""
 
 from __future__ import annotations
 
 import asyncio
 import re
 import time
+from urllib.parse import urlparse
 from ddgs import DDGS
 
 _FILLER_PREFIX = re.compile(
-    r"^(?:what\s+is\s+(?:the\s+)?|tell\s+me\s+(?:the\s+)?|can\s+you\s+find\s+|please\s+)",
+    r"^(?:what\s+is\s+(?:the\s+)?|tell\s+me\s+(?:the\s+)?|can\s+you\s+(?:find|search|check)\s+|please\s+)",
     re.IGNORECASE,
 )
 _SEARCH_CACHE: dict[str, tuple[float, str]] = {}
 _CACHE_TTL_S = 300.0
+_CACHE_MAX_SIZE = 128
 
 
 def clean_search_query(query: str) -> str:
@@ -23,6 +25,15 @@ def clean_search_query(query: str) -> str:
     return cleaned or query.strip()
 
 
+def _format_source_label(href: str) -> str:
+    """Return a short domain name instead of 250-char tracking/redirect URLs."""
+    if not href or href.startswith("/go/"):
+        return ""
+    parsed = urlparse(href)
+    host = parsed.netloc.removeprefix("www.")
+    return host if host and len(host) <= 40 else ""
+
+
 def _search_sync(query: str, max_results: int = 3) -> str:
     q = clean_search_query(query)
     now = time.monotonic()
@@ -30,10 +41,11 @@ def _search_sync(query: str, max_results: int = 3) -> str:
     if cached and (now - cached[0]) < _CACHE_TTL_S:
         return cached[1]
 
-    results = []
-    for backend in ("bing,brave", "auto"):
+    # brave responds in ~0.4s with clean URLs; fallback to auto/bing only if needed
+    results: list[dict] = []
+    for backend in ("brave", "auto", "bing"):
         try:
-            with DDGS(timeout=4) as ddgs:
+            with DDGS(timeout=6) as ddgs:
                 results = list(ddgs.text(q, max_results=max_results, backend=backend))
             if results:
                 break
@@ -42,13 +54,19 @@ def _search_sync(query: str, max_results: int = 3) -> str:
 
     if not results:
         return "No web results found."
-    lines = []
-    for idx, r in enumerate(results, 1):
-        title = r.get("title", "")
-        href = r.get("href", "")
-        body = r.get("body", "")
-        lines.append(f"[{idx}] {title} ({href}): {body}")
+
+    lines: list[str] = []
+    for idx, r in enumerate(results[:max_results], 1):
+        title = re.sub(r"\s+", " ", (r.get("title") or "")).strip()[:70]
+        body = re.sub(r"\s+", " ", (r.get("body") or "")).strip()[:200]
+        source = _format_source_label(r.get("href") or "")
+        header = f"[{idx}] {title} ({source})" if source else f"[{idx}] {title}"
+        lines.append(f"{header}: {body}")
+
     formatted = "\n".join(lines)
+    if len(_SEARCH_CACHE) >= _CACHE_MAX_SIZE:
+        oldest_key = min(_SEARCH_CACHE, key=lambda k: _SEARCH_CACHE[k][0])
+        _SEARCH_CACHE.pop(oldest_key, None)
     _SEARCH_CACHE[q] = (now, formatted)
     return formatted
 

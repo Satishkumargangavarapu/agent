@@ -1,6 +1,33 @@
 import { useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
-import { Bot, FileUp, Plus, Send, Trash2, Wrench } from 'lucide-react'
+import { Bot, Check, Copy, FileUp, Globe, Plus, Send, Square, Trash2, Wrench } from 'lucide-react'
+
+function CodeBlock({ children, className }) {
+  const [copied, setCopied] = useState(false)
+  const text = String(children).replace(/\n$/, '')
+  const isBlock = Boolean(className) || text.includes('\n')
+
+  if (!isBlock) {
+    return <code className={className}>{children}</code>
+  }
+
+  function copy() {
+    navigator.clipboard?.writeText(text)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
+  }
+
+  return (
+    <div className="code-block-wrap">
+      <button className="copy-code-btn" onClick={copy} type="button">
+        {copied ? <Check size={12} /> : <Copy size={12} />} {copied ? 'Copied' : 'Copy'}
+      </button>
+      <pre>
+        <code className={className}>{text}</code>
+      </pre>
+    </div>
+  )
+}
 
 export default function App() {
   const [conversations, setConversations] = useState([])
@@ -10,10 +37,12 @@ export default function App() {
   const [models, setModels] = useState(['qwen2.5:3b'])
   const [selectedModel, setSelectedModel] = useState('qwen2.5:3b')
   const [useTools, setUseTools] = useState(true)
+  const [forceWeb, setForceWeb] = useState(false)
   const [streaming, setStreaming] = useState(false)
   const [uploadStatus, setUploadStatus] = useState('')
   const bottomRef = useRef(null)
   const fileInputRef = useRef(null)
+  const abortRef = useRef(null)
 
   useEffect(() => {
     fetch('/api/models')
@@ -83,8 +112,13 @@ export default function App() {
     e.target.value = ''
   }
 
-  async function sendMessage() {
-    const text = input.trim()
+  function stopStreaming() {
+    abortRef.current?.abort()
+    setStreaming(false)
+  }
+
+  async function sendMessage(overrideText) {
+    const text = (overrideText ?? input).trim()
     if (!text || streaming) return
 
     let convId = activeId
@@ -96,7 +130,7 @@ export default function App() {
       setActiveId(convId)
     }
 
-    setInput('')
+    if (!overrideText) setInput('')
     setStreaming(true)
     setMessages((prev) => [
       ...prev,
@@ -104,16 +138,21 @@ export default function App() {
       { role: 'assistant', content: '', tools: [] },
     ])
 
+    const controller = new AbortController()
+    abortRef.current = controller
+
     try {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           conversation_id: convId,
           message: text,
           model: selectedModel,
           provider: 'ollama',
           use_tools: useTools,
+          force_web_search: forceWeb,
         }),
       })
 
@@ -151,6 +190,16 @@ export default function App() {
         }
       }
       loadConversations()
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        setMessages((prev) => {
+          const next = [...prev]
+          const last = { ...next[next.length - 1] }
+          last.content += `\n\n**Error:** Could not reach backend.`
+          next[next.length - 1] = last
+          return next
+        })
+      }
     } finally {
       setStreaming(false)
     }
@@ -200,6 +249,14 @@ export default function App() {
               <Wrench size={13} style={{ marginRight: 4, verticalAlign: 'middle' }} />
               Tools: {useTools ? 'ON' : 'OFF'}
             </button>
+            <button
+              className={`pill-btn ${forceWeb ? 'active' : ''}`}
+              onClick={() => setForceWeb((v) => !v)}
+              title="Force live web search on every message"
+            >
+              <Globe size={13} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              Web: {forceWeb ? 'ALWAYS' : 'AUTO'}
+            </button>
             <button className="pill-btn" onClick={() => fileInputRef.current?.click()}>
               <FileUp size={13} style={{ marginRight: 4, verticalAlign: 'middle' }} />
               Upload Doc
@@ -216,11 +273,22 @@ export default function App() {
 
         <section className="messages">
           {messages.length === 0 && (
-            <div style={{ color: '#8b949e', textAlign: 'center', marginTop: 80 }}>
+            <div style={{ color: '#8b949e', textAlign: 'center', marginTop: 70 }}>
               <h2>Ask anything</h2>
               <p style={{ marginTop: 8 }}>
-                Powered by Ollama ({selectedModel}) with Web Search, Local RAG, and Python Execution.
+                Powered by Ollama ({selectedModel}) with Live Web Search, Code Generation, and RAG.
               </p>
+              <div className="starter-grid">
+                <button className="starter-chip" onClick={() => sendMessage('What is the current USD to INR rate?')}>
+                  What is the current USD to INR rate?
+                </button>
+                <button className="starter-chip" onClick={() => sendMessage('Write a Python function for binary search')}>
+                  Write a Python function for binary search
+                </button>
+                <button className="starter-chip" onClick={() => sendMessage('Search latest AI news today')}>
+                  Search latest AI news today
+                </button>
+              </div>
             </div>
           )}
 
@@ -229,11 +297,17 @@ export default function App() {
               {m.tools?.map((t, ti) => (
                 <div key={ti} className="tool-box">
                   <strong>Tool: {t.tool}</strong> — <code>{t.input}</code>
-                  {t.output && <div style={{ marginTop: 4 }}>{t.output.slice(0, 200)}...</div>}
+                  {t.output ? (
+                    <div style={{ marginTop: 4 }}>{t.output.slice(0, 220)}...</div>
+                  ) : (
+                    <div style={{ marginTop: 4 }}>Searching...</div>
+                  )}
                 </div>
               ))}
               <div className="bubble">
-                <ReactMarkdown>{m.content || (streaming && idx === messages.length - 1 ? '...' : '')}</ReactMarkdown>
+                <ReactMarkdown components={{ code: CodeBlock }}>
+                  {m.content || (streaming && idx === messages.length - 1 ? 'Thinking...' : '')}
+                </ReactMarkdown>
               </div>
             </div>
           ))}
@@ -253,9 +327,15 @@ export default function App() {
               }
             }}
           />
-          <button className="send-btn" onClick={sendMessage} disabled={streaming || !input.trim()}>
-            <Send size={15} /> Send
-          </button>
+          {streaming ? (
+            <button className="stop-btn" onClick={stopStreaming}>
+              <Square size={14} /> Stop
+            </button>
+          ) : (
+            <button className="send-btn" onClick={() => sendMessage()} disabled={!input.trim()}>
+              <Send size={15} /> Send
+            </button>
+          )}
         </div>
       </main>
     </div>
