@@ -16,6 +16,7 @@ from .config import (
     CLOUD_API_BASE,
     CLOUD_MODEL,
     DEFAULT_MODEL,
+    MAX_MESSAGE_CHARS,
     OLLAMA_BASE_URL,
     OLLAMA_KEEP_ALIVE,
     OLLAMA_NUM_CTX,
@@ -83,7 +84,7 @@ app.add_middleware(
 
 class ChatRequest(BaseModel):
     conversation_id: str
-    message: str = Field(..., min_length=1, max_length=16000)
+    message: str = Field(..., min_length=1, max_length=MAX_MESSAGE_CHARS)
     model: str = DEFAULT_MODEL
     provider: str = "ollama"
     use_tools: bool = True

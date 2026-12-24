@@ -168,11 +168,29 @@ def test_a3_foreign_keys_and_404_for_unknown_chats(iso):
 
 
 def test_a4_reject_empty_whitespace_and_oversized_messages(iso):
+    from unittest.mock import patch
+    from app import agent as agent_mod
+    from app.config import MAX_MESSAGE_CHARS
+
     with TestClient(app) as client:
         cid = client.post("/api/conversations").json()["id"]
         assert client.post("/api/chat", json={"conversation_id": cid, "message": ""}).status_code == 422
         assert client.post("/api/chat", json={"conversation_id": cid, "message": "   \n\t  "}).status_code == 422
-        assert client.post("/api/chat", json={"conversation_id": cid, "message": "x" * 16001}).status_code == 422
+        # Boundary: MAX_MESSAGE_CHARS + 1 rejected (422); exact MAX_MESSAGE_CHARS accepted (200)
+        assert (
+            client.post("/api/chat", json={"conversation_id": cid, "message": "x" * (MAX_MESSAGE_CHARS + 1)}).status_code
+            == 422
+        )
+
+        async def ok_stream(*args, **kwargs):
+            yield "ok"
+
+        with patch.object(agent_mod, "chat_stream", side_effect=ok_stream):
+            r_exact = client.post(
+                "/api/chat",
+                json={"conversation_id": cid, "message": "a" * MAX_MESSAGE_CHARS, "use_tools": False},
+            )
+            assert r_exact.status_code == 200
 
 
 def test_w9_tool_loop_caps_at_3_and_produces_final_answer(iso):

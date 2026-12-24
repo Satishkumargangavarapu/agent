@@ -20,6 +20,8 @@ OLLAMA_NUM_THREAD = int(os.getenv("OLLAMA_NUM_THREAD", "4"))
 OLLAMA_MAX_TOKENS = int(os.getenv("OLLAMA_MAX_TOKENS", "1280"))
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
 MAX_INPUT_TOKEN_BUDGET = int(os.getenv("MAX_INPUT_TOKEN_BUDGET", "1600"))
+# ~1250 tokens max per message so message + system prompt (~150 tok) + reply (1280 tok) fit num_ctx=3072
+MAX_MESSAGE_CHARS = int(os.getenv("MAX_MESSAGE_CHARS", "5000"))
 
 # Optional cloud OpenAI-compatible endpoint (e.g. Groq, OpenRouter, Gemini OpenAI compat)
 CLOUD_API_BASE = os.getenv("CLOUD_API_BASE", "")
