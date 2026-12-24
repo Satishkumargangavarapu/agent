@@ -215,3 +215,25 @@ def test_w3_code_requests_skip_search_unless_explicit():
     assert needs_live_web_search("write code to fetch the latest news") is False
     assert needs_live_web_search("write a python script to fetch current bitcoin price") is False
     assert needs_live_web_search("search the web for latest news and write a summary script") is True
+
+
+def test_event_loop_client_lifecycle_across_loops():
+    from app import llm_client
+
+    # Hold reference to c1 so CPython cannot reuse its id(); each loop must get a distinct live client
+    async def get_client_obj():
+        c = llm_client._get_client()
+        assert not c.is_closed
+        return c
+
+    c1 = asyncio.run(get_client_obj())
+    c2 = asyncio.run(get_client_obj())
+    assert c1 is not c2
+
+    async def verify_close():
+        c = llm_client._get_client()
+        assert not c.is_closed
+        await llm_client.close_client()
+        assert c.is_closed
+
+    asyncio.run(verify_close())

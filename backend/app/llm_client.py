@@ -6,6 +6,7 @@ import asyncio
 from collections import OrderedDict
 import json
 from typing import AsyncIterator
+import weakref
 # pyrefly: ignore [missing-import]
 import httpx
 
@@ -20,19 +21,37 @@ from .config import (
     OLLAMA_NUM_THREAD,
 )
 
-_CLIENT: httpx.AsyncClient | None = None
+_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
 _EMBED_CACHE: OrderedDict[str, list[float]] = OrderedDict()
 _EMBED_CACHE_MAX = 256
 
 
 def _get_client() -> httpx.AsyncClient:
-    global _CLIENT
-    if _CLIENT is None or _CLIENT.is_closed:
-        _CLIENT = httpx.AsyncClient(
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return httpx.AsyncClient(
             timeout=httpx.Timeout(120.0, connect=5.0),
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         )
-    return _CLIENT
+    client = _CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(120.0, connect=5.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+        _CLIENTS[loop] = client
+    return client
+
+
+async def close_client() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    client = _CLIENTS.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 async def list_local_models() -> list[str]:

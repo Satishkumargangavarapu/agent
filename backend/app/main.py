@@ -21,7 +21,7 @@ from .config import (
     OLLAMA_NUM_CTX,
     OLLAMA_NUM_THREAD,
 )
-from .llm_client import _get_client, list_local_models
+from .llm_client import _get_client, close_client, list_local_models
 from .memory import (
     create_conversation,
     delete_conversation,
@@ -67,6 +67,7 @@ async def lifespan(_: FastAPI):
         yield
     finally:
         warm_task.cancel()
+        await close_client()
 
 
 init_db()
