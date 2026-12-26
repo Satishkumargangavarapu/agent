@@ -1,5 +1,7 @@
 # QA Test Report — Local AI Chat Agent & TinyGPT Pipeline
 
+> **NOTE:** These test results were captured **before** the hardening fixes on branch `fix/qa-hardening`. For post-fix results, verified token counts, and remaining risks, see [FIX_REPORT.md](FIX_REPORT.md).
+
 **Date:** 2026-12-24  
 **Environment:** Windows 64-bit • Intel Core i5-8250U (4C/8T) • 8.00 GB RAM (7.84 GB usable) • Intel UHD 620 (CPU-only) • Python 3.13.17 (`d:\llm\.venv`) • Node v24.18.0 • Ollama (`qwen2.5:3b`, `llama3.2:latest`, `nomic-embed-text:latest`)  
 **Isolation:** Executed on an isolated copy (`scratch/qa_copy`) with temporary SQLite DB, temporary `self_train.jsonl`, harmless canary file, and Vite build redirected to `scratch/frontend_dist`. **No application code in `d:\llm` was modified.**

@@ -32,6 +32,8 @@ def init_db() -> None:
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 summary TEXT NOT NULL DEFAULT '',
+                friend_mode INTEGER NOT NULL DEFAULT 0,
+                roast_level TEXT NOT NULL DEFAULT 'gentle',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS messages (
@@ -55,27 +57,47 @@ def init_db() -> None:
         )
         # Safe migrations for pre-existing databases
         _ensure_column(conn, "conversations", "summary", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "conversations", "friend_mode", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "conversations", "roast_level", "TEXT NOT NULL DEFAULT 'gentle'")
         _ensure_column(conn, "messages", "sources", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "doc_chunks", "conversation_id", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "doc_chunks", "content_hash", "TEXT NOT NULL DEFAULT ''")
 
 
-def create_conversation(title: str = "New Chat") -> dict[str, Any]:
+def _row_to_conv(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["friend_mode"] = bool(d.get("friend_mode", 0))
+    level = d.get("roast_level") or "gentle"
+    d["roast_level"] = level if level in {"off", "gentle", "savage"} else "gentle"
+    return d
+
+
+def create_conversation(
+    title: str = "New Chat",
+    friend_mode: bool = False,
+    roast_level: str = "gentle",
+) -> dict[str, Any]:
     conv_id = str(uuid.uuid4())
+    level = roast_level if roast_level in {"off", "gentle", "savage"} else "gentle"
     with _connect() as conn:
-        conn.execute("INSERT INTO conversations (id, title) VALUES (?, ?)", (conv_id, title))
+        conn.execute(
+            "INSERT INTO conversations (id, title, friend_mode, roast_level) VALUES (?, ?, ?, ?)",
+            (conv_id, title, 1 if friend_mode else 0, level),
+        )
         row = conn.execute(
-            "SELECT id, title, summary, created_at FROM conversations WHERE id = ?", (conv_id,)
+            "SELECT id, title, summary, friend_mode, roast_level, created_at FROM conversations WHERE id = ?",
+            (conv_id,),
         ).fetchone()
-    return dict(row)
+    return _row_to_conv(row)
 
 
 def get_conversation(conv_id: str) -> dict[str, Any] | None:
     with _connect() as conn:
         row = conn.execute(
-            "SELECT id, title, summary, created_at FROM conversations WHERE id = ?", (conv_id,)
+            "SELECT id, title, summary, friend_mode, roast_level, created_at FROM conversations WHERE id = ?",
+            (conv_id,),
         ).fetchone()
-    return dict(row) if row else None
+    return _row_to_conv(row) if row else None
 
 
 def list_conversations(search: str = "") -> list[dict[str, Any]]:
@@ -84,7 +106,7 @@ def list_conversations(search: str = "") -> list[dict[str, Any]]:
         if q:
             rows = conn.execute(
                 """
-                SELECT DISTINCT c.id, c.title, c.summary, c.created_at
+                SELECT DISTINCT c.id, c.title, c.summary, c.friend_mode, c.roast_level, c.created_at
                 FROM conversations c
                 LEFT JOIN messages m ON m.conversation_id = c.id
                 WHERE c.title LIKE ? OR m.content LIKE ?
@@ -94,9 +116,29 @@ def list_conversations(search: str = "") -> list[dict[str, Any]]:
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT id, title, summary, created_at FROM conversations ORDER BY created_at DESC"
+                "SELECT id, title, summary, friend_mode, roast_level, created_at FROM conversations ORDER BY created_at DESC"
             ).fetchall()
-    return [dict(r) for r in rows]
+    return [_row_to_conv(r) for r in rows]
+
+
+def update_conversation_settings(
+    conv_id: str,
+    friend_mode: bool | None = None,
+    roast_level: str | None = None,
+) -> dict[str, Any] | None:
+    updates: list[str] = []
+    params: list[Any] = []
+    if friend_mode is not None:
+        updates.append("friend_mode = ?")
+        params.append(1 if friend_mode else 0)
+    if roast_level is not None and roast_level in {"off", "gentle", "savage"}:
+        updates.append("roast_level = ?")
+        params.append(roast_level)
+    if updates:
+        params.append(conv_id)
+        with _connect() as conn:
+            conn.execute(f"UPDATE conversations SET {', '.join(updates)} WHERE id = ?", params)
+    return get_conversation(conv_id)
 
 
 def update_conversation_title(conv_id: str, title: str) -> None:

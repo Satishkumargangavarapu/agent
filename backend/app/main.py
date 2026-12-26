@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
-from typing import AsyncIterator
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from typing import AsyncIterator, Literal
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
@@ -33,6 +33,7 @@ from .memory import (
     init_db,
     list_chat_docs,
     list_conversations,
+    update_conversation_settings,
     update_conversation_title,
 )
 from .rag import ingest_document
@@ -73,7 +74,7 @@ async def lifespan(_: FastAPI):
 
 
 init_db()
-app = FastAPI(title="Local AI Agent", lifespan=lifespan)
+app = FastAPI(title="Divya Srii", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -91,6 +92,8 @@ class ChatRequest(BaseModel):
     use_tools: bool = True
     force_web_search: bool = False
     auto_approve_code: bool = False
+    friend_mode: bool | None = None
+    roast_level: Literal["off", "gentle", "savage"] | None = None
 
     @field_validator("message")
     @classmethod
@@ -101,6 +104,11 @@ class ChatRequest(BaseModel):
         if toks > MAX_MESSAGE_TOKENS:
             raise ValueError(f"Message too long (~{toks} tokens; maximum is {MAX_MESSAGE_TOKENS} tokens).")
         return value
+
+
+class ConversationSettingsRequest(BaseModel):
+    friend_mode: bool | None = None
+    roast_level: Literal["off", "gentle", "savage"] | None = None
 
 
 class RenameRequest(BaseModel):
@@ -143,8 +151,24 @@ async def get_conversations(q: str = Query(default="")) -> list[dict]:
 
 
 @app.post("/api/conversations")
-async def new_conversation() -> dict:
-    return create_conversation()
+async def new_conversation(req: ConversationSettingsRequest | None = Body(default=None)) -> dict:
+    return create_conversation(
+        friend_mode=bool(req.friend_mode) if req and req.friend_mode is not None else False,
+        roast_level=req.roast_level if req and req.roast_level is not None else "gentle",
+    )
+
+
+@app.patch("/api/conversations/{conv_id}/settings")
+async def update_settings(conv_id: str, req: ConversationSettingsRequest) -> dict:
+    if get_conversation(conv_id) is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    updated = update_conversation_settings(
+        conv_id,
+        friend_mode=req.friend_mode,
+        roast_level=req.roast_level,
+    )
+    assert updated is not None
+    return updated
 
 
 @app.patch("/api/conversations/{conv_id}")
@@ -242,6 +266,8 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                 use_tools=req.use_tools,
                 force_web_search=req.force_web_search,
                 auto_approve_code=req.auto_approve_code,
+                friend_mode=req.friend_mode,
+                roast_level=req.roast_level,
             ):
                 yield f"data: {json.dumps(event)}\n\n"
         except Exception as exc:

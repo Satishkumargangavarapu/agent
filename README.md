@@ -18,7 +18,7 @@ A lightweight ChatGPT / Gemini-style local AI assistant and LLM training reposit
 * **Local / Cloud Toggle:** Switch between local Ollama and an optional OpenAI-compatible Cloud API when `CLOUD_API_BASE`, `CLOUD_API_KEY`, and `CLOUD_MODEL` are configured.
 
 ### Smarter & Safer Backend (`backend/`)
-* **Script-Aware Rolling Memory:** Uses UTF-8/Indic-aware token estimation (`~0.28` tok/ASCII char, `~1.70` tok/non-ASCII char like Telugu) with `MAX_MESSAGE_TOKENS=850`, `MAX_MESSAGE_CHARS=3000`, `MAX_INPUT_TOKEN_BUDGET=1250`, `OLLAMA_MAX_TOKENS=1280`, and `OLLAMA_NUM_CTX=3072` so neither English nor Telugu prompts silently truncate. Older turns fold into `conversations.summary` in SQLite. Ollama `prompt_eval_count` and `eval_count` are logged in `app.llm_client`.
+* **Script-Aware Rolling Memory:** Uses UTF-8/Indic-aware token estimation (`~0.28` tok/ASCII char, `~1.70` tok/non-ASCII char like Telugu) with **`MAX_MESSAGE_TOKENS=850`** (**up to `3,000` English chars, or about `500` Telugu/Indic chars**, shown live in the UI with a clear error message if exceeded), `MAX_INPUT_TOKEN_BUDGET=1250`, `MAX_SUMMARY_TOKENS=180`, `MAX_TOOL_RESULT_TOKENS=900` (shared fairly across all retrieved chunks so chunks 3 and 4 are preserved), `OLLAMA_MAX_TOKENS=1280`, and `OLLAMA_NUM_CTX=3072`. Older turns fold into `conversations.summary` in SQLite. Ollama `prompt_eval_count` and `eval_count` are logged in `app.llm_client`.
 * **Deterministic Live FX Rates (`fx_rates.py`):** Currency conversion/rate questions query `open.er-api.com` (fallback `api.frankfurter.dev`) directly in Python—displaying the exact rate, `last updated` timestamp, and clickable source URL, or `"currently unavailable"` on API failure—without letting the LLM invent numbers.
 * **Smart Web Search (`web_search.py`):** Brave-first via `ddgs` (`auto`/`bing` fallback, 5-minute TTL cache, real clickable `http(s)` citations saved in `messages.sources`). Code-writing prompts (`"write code to fetch the latest news"`) skip search unless explicitly requested; technical terms (`"learning rate"`, `"electric current"`, `"current directory"`) do not falsely trigger search. Tool loops cap at `3` steps.
 * **Per-Chat Document RAG (`rag.py`, `memory.py`):** Scoped per `conversation_id`, supporting **PDF, DOCX, CSV, TXT, and MD** with **drag-and-drop upload**, **10 MB streaming cap (`413`)**, binary/corrupt-PDF rejection (`400`), scanned-PDF warning, and **SHA-256 per-chat deduplication**.
@@ -92,9 +92,9 @@ Open `http://localhost:5173` in your browser.
 
 ## 4. Running Tests & Training
 
-### Automated Test Suite (`46` Total Tests: `44` `pytest` + `2` Playwright E2E)
+### Automated Test Suite (`47` Total Tests: `45` `pytest` + `2` Playwright E2E)
 ```powershell
-# 44 Python tests (12 backend core + 16 edge-case/security + 11 QA fix regressions + 5 TinyGPT training)
+# 45 Python tests (12 backend core + 16 edge-case/security + 12 QA fix regressions + 5 TinyGPT training)
 .\.venv\Scripts\python.exe -m pytest backend/tests training/01_tiny_llm_scratch/tests -v
 
 # Production build + 2 Playwright browser E2E tests (uses installed Chrome)
@@ -106,8 +106,9 @@ cd ..
 
 ### Local TinyGPT Training (CPU)
 ```powershell
-# Optional: keep Hugging Face dataset cache inside the repo folder instead of C:\Users\<you>\.cache
-$env:HF_HOME = ".\.hf_cache"
+# Run from the repo root so $PWD\.hf_cache resolves to <repo>\.hf_cache (not C:\)
+$env:HF_HOME = "$PWD\.hf_cache"
+Write-Host "HF_HOME=$env:HF_HOME"
 cd training\01_tiny_llm_scratch
 ..\..\.venv\Scripts\python.exe train.py --datasets tinystories,wikitext,alpaca --samples-per-dataset 500 --steps 300
 ..\..\.venv\Scripts\python.exe generate.py --prompt "Once upon a time" --max-tokens 60
@@ -131,7 +132,7 @@ If VS Code shows `Cannot find module datasets` in `.ipynb` cells, click **Select
 
 ---
 
-## 5. Complete Repository File List (`41` Tracked Files)
+## 5. Complete Repository File List (`40` Tracked Files)
 
 ```text
 ./
@@ -162,7 +163,7 @@ If VS Code shows `Cannot find module datasets` in `.ipynb` cells, click **Select
 │   └── tests/
 │       ├── test_backend.py                              # 12 core backend tests
 │       ├── test_edge_cases.py                           # 16 security, Unicode, SQLi, cache, boundary, and mode tests
-│       └── test_qa_fixes.py                             # 11 regression tests for QA hardening fixes
+│       └── test_qa_fixes.py                             # 12 regression tests for QA hardening fixes
 │
 ├── frontend/
 │   ├── index.html                                       # HTML entry mounting src/main.jsx
@@ -189,9 +190,7 @@ If VS Code shows `Cannot find module datasets` in `.ipynb` cells, click **Select
     └── 02_cloud_finetune/
         ├── dpo_align.ipynb                              # Colab/Kaggle T4 DPO alignment notebook
         ├── export_gguf.py                               # Ollama Modelfile generator & importer
-        ├── sft_unsloth.ipynb                            # Colab/Kaggle T4 QLoRA SFT notebook
-        └── unsloth_compiled_cache/
-            └── moe_utils.py                             # Unsloth compiled cache file
+        └── sft_unsloth.ipynb                            # Colab/Kaggle T4 QLoRA SFT notebook
 ```
 
 ---
@@ -226,8 +225,10 @@ If VS Code shows `Cannot find module datasets` in `.ipynb` cells, click **Select
 | `OLLAMA_MAX_TOKENS` | `1280` | Max completion tokens |
 | `OLLAMA_KEEP_ALIVE` | `30m` | Keep model loaded in RAM |
 | `MAX_INPUT_TOKEN_BUDGET` | `1250` | History + prompt token budget (leaving headroom for docs + 1280-token reply) |
-| `MAX_MESSAGE_TOKENS` | `850` | Max estimated tokens per user message (protects against high-token scripts like Telugu) |
-| `MAX_MESSAGE_CHARS` | `3000` | Max characters per user message |
+| `MAX_SUMMARY_TOKENS` | `180` | Max rolling summary tokens (prevents Telugu summaries from overflowing `num_ctx`) |
+| `MAX_TOOL_RESULT_TOKENS` | `900` | Max dynamic token budget shared fairly across all returned RAG/web chunks |
+| `MAX_MESSAGE_TOKENS` | `850` | Max estimated tokens per user message (~3,000 English chars, **~500 Telugu/Indic chars**) |
+| `MAX_MESSAGE_CHARS` | `3000` | Hard character cap per user message |
 | `AUTO_EMBED_LEARNED` | `0` | Set `1` only with 16 GB+ RAM |
 | `ENABLE_CODE_EXEC` | `0` | Set `1` only when Docker is installed for container isolation |
 | `CODE_EXEC_IMAGE` | `python:3.12-alpine` | Docker sandbox image |

@@ -32,6 +32,16 @@ test.beforeAll(async () => {
           })
           res.flushHeaders()
 
+          if (parsed.message.toLowerCase().includes('stop roasting')) {
+            res.write(sse({ type: 'user_saved', message_id: 301 }))
+            res.write(sse({ type: 'roast_level', value: 'off' }))
+            res.write(sse({ type: 'token', content: 'Got it — roasting is OFF right now.' }))
+            res.write(sse({ type: 'saved', message_id: 302 }))
+            res.write(sse({ type: 'done' }))
+            res.end()
+            return
+          }
+
           if (parsed.message.includes('code blocks')) {
             const reply =
               '```python\ndef add(a, b):\n    return a + b\n```\n\n' +
@@ -188,4 +198,84 @@ test('C4: switching conversations mid-stream never leaks tokens into the other c
   const chat2Text = await page.locator('.messages').innerText()
   expect(chat2Text).toContain('EXACT_CHAT_2_REPLY')
   expect(chat2Text).not.toContain('CHUNK_FROM_CHAT_1')
+})
+
+test('Friend Mode: neon theme toggle, roast selector, stop roasting, and Cloud privacy warning', async ({ page }) => {
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19)
+  const convState = { id: 'f1', title: 'Friend Chat', friend_mode: false, roast_level: 'gentle', created_at: now }
+  const settingsCalls = []
+  const chatPayloads = []
+
+  await page.route('**/api/models', (route) =>
+    route.fulfill({
+      json: {
+        default: 'qwen2.5:3b',
+        ollama: ['qwen2.5:3b'],
+        cloud_enabled: true,
+        cloud_model: 'gpt-demo',
+        code_exec_enabled: false,
+      },
+    }),
+  )
+  await page.route('**/api/conversations*', (route) => route.fulfill({ json: [convState] }))
+  await page.route('**/api/conversations/*/docs', (route) => route.fulfill({ json: [] }))
+  await page.route('**/api/conversations/*/messages', (route) => route.fulfill({ json: [] }))
+  await page.route('**/api/conversations/*/settings', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}')
+    settingsCalls.push(body)
+    Object.assign(convState, body)
+    await route.fulfill({ json: convState })
+  })
+  await page.route('**/api/chat', async (route) => {
+    const raw = route.request().postData() || '{}'
+    chatPayloads.push(JSON.parse(raw))
+    const upstream = await fetch(`http://127.0.0.1:${MOCK_PORT}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: raw,
+    })
+    const text = await upstream.text()
+    await route.fulfill({ contentType: 'text/event-stream', body: text })
+  })
+
+  await page.goto('/')
+  const layout = page.locator('.layout')
+  const toggle = page.getByTestId('friend-mode-toggle')
+  const roastSelect = page.getByTestId('roast-level-select')
+
+  // Default: neon theme OFF, roast selector hidden
+  await expect(layout).not.toHaveClass(/friend-mode/)
+  await expect(roastSelect).toHaveCount(0)
+
+  // Turn Friend Mode ON -> neon class applied, default roast = gentle, PATCH sent
+  await toggle.click()
+  await expect(layout).toHaveClass(/friend-mode/)
+  await expect(roastSelect).toHaveValue('gentle')
+  expect(settingsCalls).toContainEqual({ friend_mode: true })
+
+  // Change roast level to savage -> PATCH sent
+  await roastSelect.selectOption('savage')
+  await expect(roastSelect).toHaveValue('savage')
+  expect(settingsCalls).toContainEqual({ roast_level: 'savage' })
+
+  // Send "stop roasting" -> request omits roast_level, SSE flips selector immediately to off
+  await page.fill('textarea', 'stop roasting')
+  await page.click('button.send-btn')
+  await expect(roastSelect).toHaveValue('off')
+  await expect(page.locator('.messages')).toContainText('roasting is OFF')
+  expect(chatPayloads[0].friend_mode).toBe(true)
+  expect(chatPayloads[0]).not.toHaveProperty('roast_level')
+
+  // Switch to Cloud model -> privacy warning banner shown and send waits for confirmation
+  await page.locator('button', { hasText: /^Local$/ }).click()
+  await expect(page.getByTestId('cloud-friend-warning')).toBeVisible()
+  await page.fill('textarea', 'feeling anxious today')
+  await page.click('button.send-btn')
+  expect(chatPayloads).toHaveLength(1)
+  await expect(page.locator('button', { hasText: 'Send to Cloud anyway' })).toBeVisible()
+
+  // Turn Friend Mode OFF -> neon theme removed & selector hidden
+  await toggle.click()
+  await expect(layout).not.toHaveClass(/friend-mode/)
+  await expect(roastSelect).toHaveCount(0)
 })

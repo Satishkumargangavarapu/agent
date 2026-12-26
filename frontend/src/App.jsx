@@ -15,6 +15,7 @@ import {
   FileText,
   FileUp,
   Globe,
+  HeartHandshake,
   Pencil,
   Play,
   Plus,
@@ -26,6 +27,19 @@ import {
   Wrench,
   X,
 } from 'lucide-react'
+
+const MAX_MESSAGE_CHARS = 3000
+const MAX_MESSAGE_TOKENS = 850
+
+function estimateTokens(text) {
+  if (!text) return 0
+  let nonAscii = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 127) nonAscii++
+  }
+  const ascii = text.length - nonAscii
+  return Math.max(1, Math.floor(ascii * 0.28 + nonAscii * 1.7 + 0.99))
+}
 
 function extractText(node) {
   if (typeof node === 'string' || typeof node === 'number') return String(node)
@@ -91,9 +105,17 @@ export default function App() {
 
   const [useTools, setUseTools] = useState(true)
   const [forceWeb, setForceWeb] = useState(false)
+  const [friendMode, setFriendMode] = useState(false)
+  const [roastLevel, setRoastLevel] = useState('gentle')
+  const [cloudWarnConfirmed, setCloudWarnConfirmed] = useState(false)
+  const [pendingCloudSend, setPendingCloudSend] = useState(null)
   const [streaming, setStreaming] = useState(false)
   const [uploadStatus, setUploadStatus] = useState('')
   const [dragActive, setDragActive] = useState(false)
+  const [inputError, setInputError] = useState('')
+
+  const estTokens = useMemo(() => estimateTokens(input), [input])
+  const overLimit = input.length > MAX_MESSAGE_CHARS || estTokens > MAX_MESSAGE_TOKENS
 
   const bottomRef = useRef(null)
   const fileInputRef = useRef(null)
@@ -136,7 +158,7 @@ export default function App() {
     const data = await res.json()
     setConversations(data)
     if (!q.trim() && data.length > 0 && !activeIdRef.current) {
-      selectConversation(data[0].id)
+      selectConversation(data[0].id, data)
     }
   }
 
@@ -157,7 +179,11 @@ export default function App() {
     abortRef.current?.abort()
     abortRef.current = null
     setStreaming(false)
-    const res = await fetch('/api/conversations', { method: 'POST' })
+    const res = await fetch('/api/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ friend_mode: friendMode, roast_level: roastLevel }),
+    })
     const conv = await res.json()
     activeIdRef.current = conv.id
     setConversations((prev) => [conv, ...prev])
@@ -168,7 +194,7 @@ export default function App() {
     return conv.id
   }
 
-  async function selectConversation(id) {
+  async function selectConversation(id, convList = null) {
     if (activeIdRef.current !== id && abortRef.current) {
       abortRef.current.abort()
       abortRef.current = null
@@ -177,11 +203,57 @@ export default function App() {
     activeIdRef.current = id
     setActiveId(id)
     setEditingIdx(null)
+    setPendingCloudSend(null)
+    const sourceList = convList || conversations
+    const conv = sourceList.find((c) => c.id === id)
+    if (conv) {
+      setFriendMode(Boolean(conv.friend_mode))
+      setRoastLevel(conv.roast_level || 'gentle')
+    }
     const res = await fetch(`/api/conversations/${id}/messages`)
     const data = await res.json()
     if (activeIdRef.current !== id) return
     setMessages(data)
     loadChatDocs(id)
+  }
+
+  async function toggleFriendMode() {
+    const next = !friendMode
+    setFriendMode(next)
+    setCloudWarnConfirmed(false)
+    setPendingCloudSend(null)
+    if (!activeId) return
+    try {
+      const res = await fetch(`/api/conversations/${activeId}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ friend_mode: next }),
+      })
+      if (res.ok) {
+        const updated = await res.json()
+        setConversations((prev) => prev.map((c) => (c.id === activeId ? { ...c, ...updated } : c)))
+      }
+    } catch {
+      // Keep local toggle responsive
+    }
+  }
+
+  async function changeRoastLevel(level) {
+    setRoastLevel(level)
+    if (!activeId) return
+    try {
+      const res = await fetch(`/api/conversations/${activeId}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roast_level: level }),
+      })
+      if (res.ok) {
+        const updated = await res.json()
+        setConversations((prev) => prev.map((c) => (c.id === activeId ? { ...c, ...updated } : c)))
+      }
+    } catch {
+      // Keep local selection responsive
+    }
   }
 
   async function startRename(e, conv) {
@@ -275,9 +347,24 @@ export default function App() {
     }
   }
 
-  async function sendMessage(overrideText, baseMessages = null) {
+  async function sendMessage(overrideText, baseMessages = null, bypassCloudWarn = false) {
     const text = (overrideText ?? input).trim()
     if (!text || streaming) return
+
+    const msgTokens = estimateTokens(text)
+    if (text.length > MAX_MESSAGE_CHARS || msgTokens > MAX_MESSAGE_TOKENS) {
+      setInputError(
+        `Message too long (~${msgTokens} tokens / ${text.length} chars). Limit is ${MAX_MESSAGE_TOKENS} tokens (up to 3,000 English chars, or about 500 Telugu/Indic chars).`,
+      )
+      return
+    }
+    setInputError('')
+
+    if (friendMode && provider === 'cloud' && cloudEnabled && !cloudWarnConfirmed && !bypassCloudWarn) {
+      setPendingCloudSend({ text, baseMessages })
+      return
+    }
+    setPendingCloudSend(null)
 
     let convId = activeId
     if (!convId) convId = await createNewChat()
@@ -309,8 +396,35 @@ export default function App() {
           provider,
           use_tools: useTools,
           force_web_search: forceWeb,
+          friend_mode: friendMode,
         }),
       })
+
+      if (!res.ok) {
+        let detail = `Request failed (${res.status}).`
+        try {
+          const errBody = await res.json()
+          if (typeof errBody.detail === 'string') {
+            detail = errBody.detail
+          } else if (Array.isArray(errBody.detail) && errBody.detail[0]?.msg) {
+            detail = errBody.detail[0].msg
+          }
+        } catch {
+          // Keep generic HTTP error
+        }
+        if (activeIdRef.current === convId) {
+          setInputError(detail)
+          setMessages((prev) => {
+            if (prev.length === 0) return prev
+            const next = [...prev]
+            const last = { ...next[next.length - 1] }
+            last.content = `**Error:** ${detail}`
+            next[next.length - 1] = last
+            return next
+          })
+        }
+        return
+      }
 
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
@@ -327,6 +441,13 @@ export default function App() {
           if (!part.startsWith('data: ')) continue
           if (activeIdRef.current !== convId) return
           const evt = JSON.parse(part.slice(6))
+          if (evt.type === 'roast_level' && evt.value) {
+            setRoastLevel(evt.value)
+            setConversations((prev) =>
+              prev.map((c) => (c.id === convId ? { ...c, roast_level: evt.value } : c)),
+            )
+            continue
+          }
           setMessages((prev) => {
             if (activeIdRef.current !== convId || prev.length === 0) return prev
             const next = [...prev]
@@ -409,7 +530,7 @@ export default function App() {
 
   return (
     <div
-      className="layout"
+      className={`layout ${friendMode ? 'friend-mode' : ''}`}
       onDragOver={(e) => {
         e.preventDefault()
         setDragActive(true)
@@ -499,13 +620,42 @@ export default function App() {
       <main className="main">
         <header className="topbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
-            <Bot size={18} /> Local AI Agent
+            <Bot size={18} /> Divya Srii
+            {friendMode && <span className="friend-badge">Friend Mode</span>}
           </div>
           <div className="controls">
             <button
+              className={`pill-btn friend-btn ${friendMode ? 'active' : ''}`}
+              onClick={toggleFriendMode}
+              data-testid="friend-mode-toggle"
+              title="Toggle warm, honest Friend Mode with soft neon theme"
+            >
+              <HeartHandshake size={13} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+              Friend: {friendMode ? 'ON' : 'OFF'}
+            </button>
+
+            {friendMode && (
+              <select
+                aria-label="Roast level"
+                data-testid="roast-level-select"
+                value={roastLevel}
+                onChange={(e) => changeRoastLevel(e.target.value)}
+                title="Roast level (automatically turns off on distress or 'stop roasting')"
+              >
+                <option value="off">Roast: Off</option>
+                <option value="gentle">Roast: Gentle</option>
+                <option value="savage">Roast: Savage</option>
+              </select>
+            )}
+
+            <button
               className={`pill-btn ${provider === 'cloud' ? 'active' : ''}`}
               disabled={!cloudEnabled}
-              onClick={() => setProvider((p) => (p === 'ollama' ? 'cloud' : 'ollama'))}
+              onClick={() => {
+                setProvider((p) => (p === 'ollama' ? 'cloud' : 'ollama'))
+                setCloudWarnConfirmed(false)
+                setPendingCloudSend(null)
+              }}
               title={
                 cloudEnabled
                   ? `Switch between Local Ollama and Cloud (${cloudModel})`
@@ -562,7 +712,7 @@ export default function App() {
         <section className="messages">
           {messages.length === 0 && (
             <div style={{ color: '#8b949e', textAlign: 'center', marginTop: 64 }}>
-              <h2>Ask anything</h2>
+              <h2>Ask Divya Srii anything</h2>
               <p style={{ marginTop: 8 }}>
                 Drop PDF, DOCX, CSV, or TXT files anywhere • Supports LaTeX math &amp; syntax-highlighted code.
               </p>
@@ -672,28 +822,75 @@ export default function App() {
           <div ref={bottomRef} />
         </section>
 
-        <div className="composer">
-          <textarea
-            rows={1}
-            placeholder="Message your AI agent... (Enter to send, Shift+Enter for newline)"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault()
-                sendMessage()
-              }
-            }}
-          />
-          {streaming ? (
-            <button className="stop-btn" onClick={stopStreaming}>
-              <Square size={14} /> Stop
-            </button>
-          ) : (
-            <button className="send-btn" onClick={() => sendMessage()} disabled={!input.trim()}>
-              <Send size={15} /> Send
-            </button>
+        <div className="composer-wrap">
+          {friendMode && provider === 'cloud' && cloudEnabled && (
+            <div className="cloud-warning-banner" data-testid="cloud-friend-warning">
+              <span>
+                <strong>Privacy notice:</strong> Friend Mode is using the Cloud model (<code>{cloudModel}</code>). Personal or emotional chats will leave your device.
+              </span>
+              {pendingCloudSend ? (
+                <div className="cloud-warning-actions">
+                  <button
+                    className="pill-btn"
+                    onClick={() => {
+                      const pending = pendingCloudSend
+                      setCloudWarnConfirmed(true)
+                      setPendingCloudSend(null)
+                      sendMessage(pending.text, pending.baseMessages, true)
+                    }}
+                  >
+                    Send to Cloud anyway
+                  </button>
+                  <button
+                    className="pill-btn"
+                    onClick={() => {
+                      setProvider('ollama')
+                      setPendingCloudSend(null)
+                    }}
+                  >
+                    Switch to Local
+                  </button>
+                </div>
+              ) : null}
+            </div>
           )}
+          {inputError && <div className="input-error">{inputError}</div>}
+          <div className="composer">
+            <textarea
+              rows={1}
+              placeholder="Message Divya Srii... (Enter to send, Shift+Enter for newline)"
+              value={input}
+              onChange={(e) => {
+                setInput(e.target.value)
+                if (inputError) setInputError('')
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  sendMessage()
+                }
+              }}
+            />
+            {streaming ? (
+              <button className="stop-btn" onClick={stopStreaming}>
+                <Square size={14} /> Stop
+              </button>
+            ) : (
+              <button
+                className="send-btn"
+                onClick={() => sendMessage()}
+                disabled={!input.trim() || overLimit}
+              >
+                <Send size={15} /> Send
+              </button>
+            )}
+          </div>
+          <div className={`composer-meta ${overLimit ? 'over' : ''}`}>
+            <span>Limit: {MAX_MESSAGE_TOKENS} tokens (English ~{MAX_MESSAGE_CHARS} chars • Telugu/Indic ~500 chars)</span>
+            <span>
+              {estTokens}/{MAX_MESSAGE_TOKENS} tok • {input.length}/{MAX_MESSAGE_CHARS} chars
+            </span>
+          </div>
         </div>
       </main>
     </div>

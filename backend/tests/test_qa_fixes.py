@@ -313,3 +313,37 @@ def test_w1_fx_rates_api_deterministic_and_unavailable(iso):
             text = "".join(e["content"] for e in events if e["type"] == "token")
             assert "currently unavailable" in text.lower()
             assert "74." not in text and "75" not in text
+
+
+def test_fair_chunk_budget_preserves_chunks_3_and_4_and_caps_telugu_summary(iso):
+    from app.agent import _compact_summary, estimate_tokens, fit_tool_result_to_budget
+    from app.config import MAX_SUMMARY_TOKENS
+
+    # English: 4 chunks (~650 chars each) -> ALL 4 chunks must survive within 900-token budget
+    en_pad = "Standard enterprise architecture covers logging, monitoring, caching, and indexing. "
+    en_4 = "\n\n".join([
+        "[Source: a.txt | Score: 0.90]\n" + ("c1: " + en_pad * 7)[:620],
+        "[Source: a.txt | Score: 0.88]\n" + ("c2: " + en_pad * 7)[:620],
+        "[Source: a.txt | Score: 0.86]\nDELTA-303 secret code here. " + (en_pad * 6)[:550],
+        "[Source: a.txt | Score: 0.84]\nOMEGA-404 backup port here. " + (en_pad * 6)[:550],
+    ])
+    fitted_en = fit_tool_result_to_budget(en_4, 900)
+    assert "DELTA-303" in fitted_en and "OMEGA-404" in fitted_en
+    assert estimate_tokens(fitted_en) <= 900
+
+    # Telugu: 4 chunks (~600 chars each) -> ALL 4 chunks (markers near start) survive within 500-token budget
+    te_pad = "సాఫ్ట్‌వేర్ ఇంజనీరింగ్‌లో డేటాబేస్ మరియు కాషింగ్ ముఖ్యం. "
+    te_4 = "\n\n".join([
+        "[Source: t.txt | Score: 0.90]\n" + (te_pad * 9)[:550],
+        "[Source: t.txt | Score: 0.88]\n" + (te_pad * 9)[:550],
+        "[Source: t.txt | Score: 0.86]\nDELTA-303 " + (te_pad * 9)[:540],
+        "[Source: t.txt | Score: 0.84]\nOMEGA-404 " + (te_pad * 9)[:540],
+    ])
+    fitted_te = fit_tool_result_to_budget(te_4, 500)
+    assert "DELTA-303" in fitted_te and "OMEGA-404" in fitted_te
+    assert estimate_tokens(fitted_te) <= 500
+
+    # Long Telugu rolling summary must stay strictly within MAX_SUMMARY_TOKENS
+    dropped_te = [{"role": "user", "content": te_pad * 8} for _ in range(12)]
+    summary = _compact_summary("", dropped_te)
+    assert estimate_tokens(summary) <= MAX_SUMMARY_TOKENS
